@@ -105,6 +105,8 @@ fn json_commands() -> Vec<Vec<&'static str>> {
             "c-1",
             "--content",
             "a memory",
+            "--mode",
+            "append",
         ],
         vec![
             "ingest",
@@ -113,6 +115,8 @@ fn json_commands() -> Vec<Vec<&'static str>> {
             "c-1",
             "--content",
             "a memory",
+            "--mode",
+            "append",
             "--async",
         ],
     ]
