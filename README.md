@@ -135,8 +135,8 @@ Bring-your-own-key for embeddings works on every plan.
 
 `ingest documents --mode replace` reconciles each supplied document ID, including
 retiring stale trailing chunks when the new version is shorter. A document ID
-alone specifies identity: omitting `--mode` leaves the field absent from the
-request and preserves the server's default `append` behavior. Explicit
+alone specifies identity. `--mode` is required on `ingest documents` and on
+`ingest prepared`: the server has no default and refuses a request without it.
 `--mode append` adds chunks without requesting full replacement. `--mode upsert`
 is an alias for `replace`.
 

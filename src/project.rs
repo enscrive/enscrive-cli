@@ -224,7 +224,8 @@ pub fn write_marker(root: &Path, marker: &ProjectMarker) -> Result<(PathBuf, Pat
 ///
 /// - `corpus create --name <NAME> --embedding-model <MODEL>` (both required)
 /// - `corpus list`, `corpus documents --id <ID>`, `corpus stats --id <ID>`
-/// - `ingest documents --corpus-id <ID> --content <TEXT>` (`--document-id`
+/// - `ingest documents --corpus-id <ID> --mode <append|replace> --content <TEXT>`
+///   (`--mode` is required: the server has no default; `--document-id` is
 ///   optional since ENS-3054 — omitted means a content-hash id)
 /// - `search --query <QUERY> [--corpus <ID>] [--limit <N>]`
 /// - `corpus document delete --corpus-id <ID> --document-id <ID>` (cli #52)
@@ -295,6 +296,7 @@ content-hash id, so re-ingesting identical content is a no-op:
 ```sh
 enscrive ingest documents \
   --corpus-id <CORPUS_ID> \
+  --mode replace \
   --content "Auth tokens are minted in crates/server/src/auth/session.rs; the pepper comes from ESM, not env." \
   --output json
 ```
@@ -305,6 +307,7 @@ you intend to correct later — re-ingesting the same id replaces it:
 ```sh
 enscrive ingest documents \
   --corpus-id <CORPUS_ID> \
+  --mode replace \
   --document-id "convention/error-handling" \
   --content "Handlers return ApiError; never unwrap in a request path." \
   --output json
@@ -315,6 +318,7 @@ Longer memories are easier to write from a file:
 ```sh
 enscrive ingest documents \
   --corpus-id <CORPUS_ID> \
+  --mode replace \
   --document-id "debug/2026-08-01-h2-protocol-error" \
   --content-file ./notes.md \
   --output json
@@ -374,7 +378,8 @@ enscrive corpus document delete \
 ```
 
 To *correct* rather than retire, re-ingest the same `--document-id` with the
-new content.
+new content and `--mode replace`. `--mode` is required on every ingest:
+`replace` makes the stored memory equal what you send; `append` adds to it.
 
 ## Inspect
 
@@ -528,7 +533,7 @@ pub async fn init(opts: InitOptions) -> Result<serde_json::Value, String> {
             "contains_api_key": false,
         },
         "agent_commands": {
-            "remember": "enscrive ingest documents --corpus-id <CORPUS_ID> --content \"...\"",
+            "remember": "enscrive ingest documents --corpus-id <CORPUS_ID> --mode replace --content \"...\"",
             "recall": "enscrive search --query \"...\"",
             "retire": "enscrive corpus document delete --corpus-id <CORPUS_ID> --document-id <DOCUMENT_ID>",
         },

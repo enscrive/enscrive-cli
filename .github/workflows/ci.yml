@@ -386,6 +386,7 @@ jobs:
         run: |
           set -euo pipefail
           enscrive ingest documents \
+            --mode append \
             --corpus-id "${{ steps.corpus_create.outputs.corpus_id }}" \
             --content "Enscrive clean-room onboard smoke test document." \
             --output json
@@ -498,6 +499,7 @@ jobs:
             || { echo "FAIL: repeat ensure returned a DIFFERENT corpus"; exit 1; }
 
           enscrive ingest documents \
+            --mode append \
             --corpus-id "$corpus_id" \
             --document-id "wave4a-memory" \
             --content "The Wave4a canary phrase is xyzzy-plugh-${{ matrix.runtime }}; auth tokens are minted in session.rs." \
@@ -510,6 +512,7 @@ jobs:
           # control still being returned proves search was alive and the
           # corpus non-empty at the moment we concluded the delete worked.
           enscrive ingest documents \
+            --mode append \
             --corpus-id "$corpus_id" \
             --document-id "wave4a-control" \
             --content "The Wave4a canary phrase also appears in this control document, which is never deleted." \
@@ -566,7 +569,7 @@ jobs:
             --embedding-model text-embedding-3-large --output json | tee /tmp/beta-ensure.json
           beta_corpus="$(jq -r '.data.id // .data.corpus_id' /tmp/beta-ensure.json)"
 
-          enscrive ingest documents --corpus-id "$beta_corpus" \
+          enscrive ingest documents --mode append --corpus-id "$beta_corpus" \
             --document-id "beta-memory" \
             --content "Beta project memory: unrelated content about deployment runbooks." \
             --output json

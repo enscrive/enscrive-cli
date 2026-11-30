@@ -909,6 +909,12 @@ struct IngestPreparedArgs {
     #[arg(long = "document-id")]
     document_id: String,
 
+    /// Required. Reconciliation when the document ID already has stored
+    /// chunks: append adds chunks; replace makes the stored document equal
+    /// these segments (alias: upsert). The server has no default.
+    #[arg(long, value_enum)]
+    mode: DocumentIngestMode,
+
     #[arg(long)]
     voice_id: Option<String>,
 
@@ -962,11 +968,11 @@ struct IngestDocumentsArgs {
     #[arg(long = "document-id")]
     document_id: Option<String>,
 
-    /// Reconciliation per supplied document ID: append adds chunks; replace
-    /// retires stale trailing chunks when a document shrinks (alias: upsert).
-    /// Omit to preserve the server's default append behavior.
+    /// Required. Reconciliation per supplied document ID: append adds chunks;
+    /// replace retires stale trailing chunks when a document shrinks (alias:
+    /// upsert). The server has no default: a request with no mode is refused.
     #[arg(long, value_enum)]
-    mode: Option<DocumentIngestMode>,
+    mode: DocumentIngestMode,
 
     /// Content as inline text (single doc)
     #[arg(long, conflicts_with = "content_file", conflicts_with = "documents_json", conflicts_with = "documents_file")]
@@ -5187,6 +5193,7 @@ async fn main() {
                             "document_id": args.document_id,
                             "segments": segments,
                             "voice_id": args.voice_id,
+                            "mode": args.mode.as_str(),
                         });
                         let launch = match client.post_json("/v1/ingest-prepared", body).await {
                             Ok(v) => v,
@@ -5263,17 +5270,16 @@ async fn main() {
                              processes ingest asynchronously and ignores this flag"
                         );
                     }
-                    let mut body = json!({
+                    // `mode` is required by the server (400 mode_required when
+                    // absent; there is no default), so the flag is required here.
+                    let body = json!({
                         "corpus_id": args.corpus_id,
                         "documents": documents,
                         "voice_id": args.voice_id,
                         "dry_run": args.dry_run,
                         "sync": if args.sync { Some(true) } else { None::<bool> },
+                        "mode": args.mode.as_str(),
                     });
-                    // Preserve omission: null is not equivalent to the API's default.
-                    if let Some(mode) = args.mode {
-                        body["mode"] = json!(mode.as_str());
-                    }
                     let launch = match client.post_json("/v1/ingest", body).await {
                         Ok(v) => v,
                         Err(e) => request_failure("ingest documents", e).emit(fmt),
@@ -6190,11 +6196,15 @@ async fn main() {
 
                     for (batch_idx, batch) in documents.chunks(batch_size).enumerate() {
                         eprintln!("Ingesting batch {}/{}...", batch_idx + 1, total_batches);
+                        // Each corpus document is sent whole under its own id, so
+                        // the stored document must equal it: replace. (The server
+                        // refuses an ingest with no mode.)
                         let body = json!({
                             "corpus_id": corpus_id,
                             "voice_id": args.voice_id,
                             "documents": batch,
                             "dry_run": false,
+                            "mode": "replace",
                         });
                         match client.post_json("/v1/ingest", body).await {
                             Ok(_) => {
@@ -7750,6 +7760,8 @@ mod tests {
             "doc-1",
             "--segments-file",
             "segments.json",
+            "--mode",
+            "replace",
         ]);
 
         match args.command {
@@ -8015,6 +8027,7 @@ mod tests {
             corpus_id: "col-1".to_string(),
             document_id: "doc-1".to_string(),
             voice_id: None,
+            mode: DocumentIngestMode::Replace,
             r#async: false,
             timeout_secs: 1800,
             segments_json: Some("{\"content\":\"nope\"}".to_string()),
@@ -8662,6 +8675,7 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
             corpus_id: "col-1".to_string(),
             document_id: "doc-1".to_string(),
             voice_id: None,
+            mode: DocumentIngestMode::Replace,
             r#async: false,
             timeout_secs: 1800,
             segments_json: Some(
@@ -8697,6 +8711,7 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
             corpus_id: "col-1".to_string(),
             document_id: "doc-1".to_string(),
             voice_id: None,
+            mode: DocumentIngestMode::Replace,
             r#async: false,
             timeout_secs: 1800,
             segments_json: Some(

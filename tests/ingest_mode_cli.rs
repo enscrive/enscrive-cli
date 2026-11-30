@@ -137,14 +137,14 @@ fn invoke(input: &[&str]) -> (std::process::Output, Vec<Value>) {
 }
 
 #[test]
-fn document_modes_preserve_request_fields_and_omission() {
+fn document_modes_preserve_request_fields() {
     let files = tempfile::tempdir().unwrap();
     let text = files.path().join("document.txt");
     fs::write(&text, "file café\nsecond line").unwrap();
     let multi = json!([{"id":"one","content":"first","metadata":{"source":"fixture"},"fingerprint":"given"},{"id":"two","content":"second","metadata":{"n":2},"fingerprint":"other"}]);
     let documents = files.path().join("documents.json");
     fs::write(&documents, multi.to_string()).unwrap();
-    for mode in [None, Some("append"), Some("replace"), Some("upsert")] {
+    for mode in ["append", "replace", "upsert"] {
         for source in ["inline", "file", "multi-inline", "multi-file"] {
             let multi_text = multi.to_string();
             let mut args = vec![
@@ -182,9 +182,7 @@ fn document_modes_preserve_request_fields_and_omission() {
                 }
                 _ => unreachable!(),
             };
-            if let Some(mode) = mode {
-                args.extend(["--mode", mode]);
-            }
+            args.extend(["--mode", mode]);
             let (out, requests) = invoke(&args);
             assert!(
                 out.status.success(),
@@ -192,13 +190,20 @@ fn document_modes_preserve_request_fields_and_omission() {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert_eq!(requests.len(), 1);
-            let mut expected = json!({"corpus_id":"corpus-fixture","documents":expected_documents,"voice_id":"voice-fixture","dry_run":true,"sync":true});
-            if let Some(mode) = mode {
-                expected["mode"] = json!(if mode == "upsert" { "replace" } else { mode });
-            }
+            let expected = json!({"corpus_id":"corpus-fixture","documents":expected_documents,"voice_id":"voice-fixture","dry_run":true,"sync":true,"mode":if mode == "upsert" { "replace" } else { mode }});
             assert_eq!(requests[0], expected, "{mode:?}/{source}");
         }
     }
+}
+
+/// The server refuses an ingest with no `mode` (400 `mode_required`; there is
+/// no default), so the CLI refuses it first, before any request is sent.
+#[test]
+fn missing_document_mode_fails_before_any_http() {
+    let (out, requests) = invoke(&["--content", "fixture"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--mode"));
+    assert!(requests.is_empty());
 }
 
 #[test]
@@ -232,7 +237,7 @@ fn document_mode_help_explains_replacement() {
 
 #[test]
 fn no_batch_is_refused_before_any_http() {
-    let (out, requests) = invoke(&["--content", "fixture", "--no-batch"]);
+    let (out, requests) = invoke(&["--content", "fixture", "--mode", "append", "--no-batch"]);
     assert!(!out.status.success());
     let all = format!(
         "{}{}",
@@ -245,7 +250,7 @@ fn no_batch_is_refused_before_any_http() {
 
 #[test]
 fn ingest_body_never_contains_no_batch() {
-    let (out, requests) = invoke(&["--content", "fixture"]);
+    let (out, requests) = invoke(&["--content", "fixture", "--mode", "append"]);
     assert!(out.status.success());
     assert_eq!(requests.len(), 1);
     assert!(requests[0].get("no_batch").is_none());
