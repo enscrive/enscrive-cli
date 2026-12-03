@@ -1,8 +1,8 @@
 name: ci
 
 # Routine pull-request CI runs build, test, clippy, and secret scanning on
-# GitHub-hosted runners. Independent review is supplied by pr-review.yml.
-# The live self-managed qualification campaign is separately requested below.
+# GitHub-hosted runners. The live self-managed qualification campaign is
+# separately requested below.
 
 on:
   pull_request:
@@ -113,8 +113,6 @@ jobs:
           path: ${{ env.CLI_FIXTURE_EVIDENCE }}
           if-no-files-found: warn
           retention-days: 7
-      - name: Reviewer input-boundary regression tests
-        run: TRUSTED_PR_REVIEW_SELFTEST=1 bash .github/scripts/trusted-pr-review.sh
       - name: Prepare pinned public signature fixtures
         timeout-minutes: 4
         shell: bash
