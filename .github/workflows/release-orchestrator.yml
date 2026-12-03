@@ -20,12 +20,6 @@ name: release-orchestrator
 #   gh workflow run manifest.yml -R enscrive/enscrive-cli -f channel=dev -f version=<train tag>
 # (manifest.yml is workflow_dispatch only and is the sole writer of latest.json.)
 #
-# PROBE PIN IS TRAIN-ONLY (plan owner ruling, 2026-10-13): an enscrive-control-tower-tui
-# release (roster key enscrive-probe, which runs on the dev host as enscrive-probe@dev)
-# does NOT bump channels/dev.toml here. The release publishes its artifact only; the
-# enscrive-probe pin moves only through an explicit train-item PR to channels/dev.toml.
-# The run still succeeds and its summary says the bump was held.
-#
 # Idempotent: re-running with the same (repo, version) is a no-op.
 # Race-safe: concurrency group serializes all writes to dev.toml.
 #
@@ -106,7 +100,7 @@ jobs:
           # step maps to ROSTER_KEY for bump-dev-toml.py below. Reject
           # anything else before the PAT-holding checkout step runs.
           case "$REPO" in
-            enscrive-secrets-manager|enscrive-bootstrap-authority|enscrive-control-tower-tui|enscrive-cli|enscrive-developer|enscrive-observe|enscrive-embed|enscrive-metering-sentinel|enscrive-docs)
+            enscrive-secrets-manager|enscrive-bootstrap-authority|enscrive-control-tower-tui|enscrive-cli|enscrive-developer|enscrive-observe|enscrive-embed|enscrive-metering-sentinel|enscrive-docs|enscrive-deploy)
               ;;
             *)
               echo "::error::repo '$REPO' is not an allowed release-orchestrator caller"
@@ -150,17 +144,8 @@ jobs:
           case "$REPO" in
             enscrive-secrets-manager) ROSTER_KEY="esm" ;;
             enscrive-bootstrap-authority) ROSTER_KEY="eba" ;;
-            # The telemetry probe is built/signed/published by the
-            # enscrive-control-tower-tui repo but lands in the roster under the
-            # key "enscrive-probe" (see enscrive-deploy/channels/roster.toml).
-            # Train-only pin (see the header): do not bump it from a release.
-            # Record the hold and leave dev.toml untouched (no_change=true skips
-            # the commit and manifest steps).
-            enscrive-control-tower-tui)
-              echo "Probe release ${VERSION} published; enscrive-probe pin NOT bumped (train-only: move it with a train-item PR to channels/dev.toml)." >> "$GITHUB_STEP_SUMMARY"
-              echo "enscrive-probe pin held (train-only)"
-              echo "no_change=true" >> "$GITHUB_OUTPUT"
-              exit 0 ;;
+            enscrive-control-tower-tui) ROSTER_KEY="enscrive-probe" ;;
+            enscrive-deploy) ROSTER_KEY="enscrive-deploy" ;;
             enscrive-cli|enscrive-developer|enscrive-observe|enscrive-embed|enscrive-metering-sentinel|enscrive-docs)
               ROSTER_KEY="$REPO" ;;
             *)
