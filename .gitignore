@@ -2,3 +2,5 @@ target/
 CLAUDE.md
 .claude/
 internal/
+__pycache__/
+*.pyc

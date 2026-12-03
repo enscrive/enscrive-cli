@@ -114,6 +114,9 @@ jobs:
       - name: Manifest version-grammar self-test
         run: python3 .github/scripts/manifest-version-grammar-test.py
 
+      - name: Release orchestrator bump-dev-toml self-test
+        run: python3 .github/scripts/bump-dev-toml-test.py
+
       - name: Probe for shellcheck on the runner image
         id: shellcheck_probe
         run: |
