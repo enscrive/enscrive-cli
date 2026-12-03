@@ -795,6 +795,38 @@ jobs:
             /tmp/manifest-work/pinset-publication.json
           if-no-files-found: error
 
+      # ---------------------------------------------------------------------------
+      # Per-channel installer promotion (stage / prod only).
+      #
+      # Normal `dev` releases publish `/dev/install.sh` from `release.yml`.
+      # Promoting `dev -> stage` copies `/dev/install.sh` from S3, rewrites ONLY
+      # the single `DEFAULT_MANIFEST_URL` line to `releases/stage/latest.json`
+      # (verifying byte-for-byte body identity and SHA-256 readback), and
+      # publishes `/stage/install.sh`. Promoting `stage -> prod` copies
+      # `/stage/install.sh`, rewrites ONLY `DEFAULT_MANIFEST_URL` to
+      # `releases/prod/latest.json`, publishes `/install.sh`, and server-side
+      # copies it to `/install` (asserting identical ETag + SHA-256).
+      # Runs AFTER the channel manifest is published so an installer never
+      # points at an unpublished or unverified manifest.
+      # ---------------------------------------------------------------------------
+      - name: Promote channel installer (stage/prod)
+        if: inputs.channel == 'stage' || inputs.channel == 'prod'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/installer_channel.py promote \
+            --bucket "${S3_BUCKET}" \
+            --target-channel "${CHANNEL}" \
+            --receipt /tmp/manifest-work/installer-promotion.json
+
+      - name: Preserve installer promotion evidence
+        if: inputs.channel == 'stage' || inputs.channel == 'prod'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-promotion-${{ inputs.channel }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/manifest-work/installer-promotion.json
+          if-no-files-found: error
+
       - name: Invalidate CloudFront cache (fire and forget)
         shell: bash
         env:
@@ -810,11 +842,19 @@ jobs:
           # if a fresh manifest hasn't propagated. Tracked: founder-IAM
           # task to add GetInvalidation if a synchronous publish gate
           # becomes worth it.
+          CF_PATHS=(
+            "/releases/${CHANNEL}/latest.json"
+            "/releases/${CHANNEL}/${VERSION}/manifest.json"
+          )
+          if [[ "${CHANNEL}" == "stage" ]]; then
+            CF_PATHS+=("/stage/install.sh")
+          elif [[ "${CHANNEL}" == "prod" ]]; then
+            CF_PATHS+=("/install.sh" "/install")
+          fi
+
           INVALIDATION_ID=$(aws cloudfront create-invalidation \
             --distribution-id "${CF_DISTRIBUTION_ID}" \
-            --paths \
-              "/releases/${CHANNEL}/latest.json" \
-              "/releases/${CHANNEL}/${VERSION}/manifest.json" \
+            --paths "${CF_PATHS[@]}" \
             --query 'Invalidation.Id' \
             --output text)
 

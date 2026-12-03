@@ -40,12 +40,14 @@ CloudFront invalidation path, and the amplify.yml install gate. The
 extensionless `/install` remains only as a **byte-identical alias** for
 one-liners already in the wild.
 
-**One object, not two.** Both keys are produced by a single publish step: the
-`publish-installer` job in `.github/workflows/release.yml` uploads
-`installer/install.sh` to the `install.sh` key, then server-side-copies that
-S3 object to the `install` key and asserts the two ETags match before
+**One object, not two.** Both keys are produced by a single publish step (see
+§5 for per-channel isolation): `prod` promotion in `.github/workflows/manifest.yml`
+(`scripts/installer_channel.py promote --target-channel prod`) uploads the
+promoted prod installer to the `install.sh` key, then server-side-copies that
+S3 object to the `install` key and asserts both SHA-256 and ETags match before
 invalidating `/install.sh` and `/install` on CloudFront. Nobody uploads the
-installer by hand.
+installer by hand. Normal `main` releases (`release.yml` `publish-installer`)
+publish ONLY `/dev/install.sh` and never overwrite public `/install.sh`.
 
 This exists because the two keys *had* drifted. Under the previous
 hand-run `aws s3 cp` flow, live probes on 2026-08-01 found
@@ -132,8 +134,22 @@ Verified against the published `v20260710-2039` bundle, whose certificate SAN is
 the pin verifies the genuine binary, rejects a byte-flipped copy, and rejects a
 wrong-repo identity.
 
-**Escape hatch:** `--insecure` is the sole, pre-existing, documented bypass.
-It unconditionally skips cosign verification and prints a prominent warning
-banner to stderr before doing so. There is no new implicit-insecure default —
-the flag must be passed explicitly on every invocation that wants to skip
-verification (it is not persisted or env-gated).
+**Escape hatch:** `--insecure` is the sole, pre-existing, documented bypass for
+remote installs. It unconditionally skips cosign verification and prints a
+prominent warning banner to stderr before doing so. There is no new
+implicit-insecure default — the flag must be passed explicitly on every
+invocation that wants to skip verification (it is not persisted or env-gated).
+
+---
+
+## §5. Per-channel installers & `--local` localhost-only mode
+
+**Decision:**
+1. **Per-channel installer paths:**
+   - `dev`: `https://install.enscrive.io/dev/install.sh` -> defaults to `https://install.enscrive.io/releases/dev/latest.json`. Published exclusively by `.github/workflows/release.yml` (`publish-installer` via `scripts/installer_channel.py publish-dev`). Normal `main` releases never touch `/stage/install.sh`, `/install.sh`, or `/install`.
+   - `stage`: `https://install.enscrive.io/stage/install.sh` -> defaults to `https://install.enscrive.io/releases/stage/latest.json`. Promoted exclusively by `.github/workflows/manifest.yml` (`channel=stage`) by fetching `/dev/install.sh` from S3, deterministically rewriting ONLY the single `DEFAULT_MANIFEST_URL` line, verifying byte-for-byte body identity and SHA-256 readback, and publishing `/stage/install.sh`.
+   - `prod`: `https://install.enscrive.io/install.sh` (+ server-side byte-identical `/install` alias) -> defaults to `https://install.enscrive.io/releases/prod/latest.json`. Promoted exclusively by `.github/workflows/manifest.yml` (`channel=prod`) from `/stage/install.sh` with the same deterministic single-line rewrite, SHA-256 readback, and ETag identity assertions.
+2. **`--local` localhost-only mode:**
+   - `install.sh --local` allows installing an unsigned locally built binary ONLY when BOTH the manifest URL and the binary URL inside the manifest use `http://` or `https://` with host strictly `localhost`, `127.0.0.1`, or `[::1]` (no userinfo `@`, no percent-encoding, no redirects).
+   - Non-localhost URLs (including deceptive forms such as `https://localhost.evil.com/...` or `http://user@localhost@evil.com/...`) are rejected loudly with non-zero exit before any network call.
+   - SHA-256 verification remains strictly enforced in `--local` mode; only cosign verification is skipped. Non-`--local` installs remain fail-closed with mandatory cosign verification.

@@ -14,11 +14,13 @@ name: release
 # verifies, before configuring AWS credentials, that the tagged commit
 # (GITHUB_SHA) is protected main's head or an ancestor of it (GitHub
 # compare API), so a tag push cannot release a commit that never reached
-# protected main. `publish-installer`'s install.sh/`install` alias writes
-# are DELIBERATELY EXCLUDED from the idempotent-write pattern: per
-# installer/DESIGN-DECISIONS.md §2 they are a mutable "latest" pointer that
-# must be overwritable on every release, not a versioned, immutable
-# artifact -- `--if-none-match` doesn't apply there.
+# protected main. `publish-installer`'s `dev/install.sh` write is
+# DELIBERATELY EXCLUDED from the idempotent-write pattern: per
+# installer/DESIGN-DECISIONS.md §2/§5 it is a mutable dev-channel pointer
+# that must be overwritable on every release, not a versioned, immutable
+# artifact -- `--if-none-match` doesn't apply there. Public `/install.sh`
+# and `/stage/install.sh` are NEVER touched here; they advance only via
+# promotion in `.github/workflows/manifest.yml`.
 
 on:
     push:
@@ -752,37 +754,29 @@ jobs:
           put_bundle_or_verify_existing "${SUMS_KEY}.bundle" "${SUMS_LOCAL}.bundle" "${SUMS_LOCAL}"
 
   # ---------------------------------------------------------------------------
-  # Publish the installer itself — ONE object, one alias, no drift.
+  # Publish the DEV channel installer ONLY (`/dev/install.sh`).
   #
-  # install.sh was previously published by hand (`aws s3 cp`, per a comment in
-  # its own header), separately to the `install.sh` key and the extensionless
-  # `install` alias. Two hand-uploaded copies of a security-critical
-  # `curl | sh` target drift, and they did: live probes on 2026-08-01 found
-  # install.enscrive.io/install.sh and /install both 200 but serving DIFFERENT
-  # objects (15,582 vs 15,496 bytes).
-  #
-  # This job makes that structurally impossible. It uploads `install.sh` once,
-  # then produces `install` by a server-side S3 copy of that exact object — a
-  # copy, never a second upload — and refuses to finish unless both keys report
-  # the same ETag. Both CloudFront paths are then invalidated together.
-  # Governance: installer/DESIGN-DECISIONS.md §2.
+  # Normal `main` releases MUST NOT overwrite public `/install.sh` or `/install`
+  # (nor `/stage/install.sh`). Channel promotion (`dev -> stage -> prod`) is
+  # handled exclusively by `.github/workflows/manifest.yml` via
+  # `scripts/installer_channel.py promote`, which copies the tested lower
+  # channel's installer, rewrites only `DEFAULT_MANIFEST_URL`, verifies
+  # byte-for-byte body identity + SHA-256 readback, and (for prod) maintains
+  # the byte-identical `/install` server-side copy alias.
+  # Governance: installer/DESIGN-DECISIONS.md §2, §5.
   # ---------------------------------------------------------------------------
   publish-installer:
-    name: publish installer (install.sh + /install alias)
-    # Waits on publish, aggregate AND sign (not just aggregate) so install.sh
-    # never advances in a run that sign later rejects: a publish that failed
-    # its digest re-check, or a signing failure, must not leave a fresh
-    # installer live while the binary it points at is unsigned or unverified.
+    name: publish dev installer (/dev/install.sh)
+    # Waits on publish, aggregate AND sign (not just aggregate) so
+    # /dev/install.sh never advances in a run that sign later rejects: a
+    # publish that failed its digest re-check, or a signing failure, must not
+    # leave a fresh installer live while the binary it points at is unsigned
+    # or unverified.
     needs: [publish, aggregate, sign]
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # required for OIDC role assumption
       contents: read
-    env:
-      # Small max-age: the installer is a pointer document, not an immutable
-      # artifact, and a bad one should be correctable in minutes.
-      INSTALLER_CONTENT_TYPE: "text/x-shellscript; charset=utf-8"
-      INSTALLER_CACHE_CONTROL: "public, max-age=300"
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -795,95 +789,31 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Upload install.sh (the one canonical object)
+      - name: Publish dev/install.sh (verified readback, dev channel only)
         shell: bash
         run: |
           set -euo pipefail
           # RELSPLIT-D: this write is DELIBERATELY excluded from the
           # `--if-none-match` idempotent-write pattern used for the
-          # versioned artifacts above. install.sh is a mutable "latest"
-          # pointer (see the job header and installer/DESIGN-DECISIONS.md
-          # §2) that every release must be able to overwrite -- unlike
-          # releases/<tag>/... objects, this key is not append-only, so
-          # conditional-create would make every release after the first
-          # fail here permanently.
-          # Both sides of && are plain `test` conditions with no side
-          # effects, so this is `if ! (A && B); then C; fi`, not the
-          # A-succeeds-but-B-fails footgun SC2015 warns about.
-          # shellcheck disable=SC2015
-          [ -f installer/install.sh ] && [ ! -L installer/install.sh ] || {
-            echo "::error::installer/install.sh is missing or not a regular file"
-            exit 1
-          }
-          aws s3 cp \
-            installer/install.sh \
-            "s3://${S3_BUCKET}/install.sh" \
-            --content-type "${INSTALLER_CONTENT_TYPE}" \
-            --cache-control "${INSTALLER_CACHE_CONTROL}"
+          # versioned artifacts above. `dev/install.sh` is a mutable
+          # dev-channel pointer that every release must be able to overwrite.
+          # `scripts/installer_channel.py publish-dev` verifies that
+          # `installer/install.sh` is a regular file defaulting to
+          # `releases/dev/latest.json`, uploads ONLY `dev/install.sh` (never
+          # touching `/install.sh`, `/install`, or `/stage/install.sh`), and
+          # verifies exact SHA-256 readback from S3.
+          python3 scripts/installer_channel.py publish-dev \
+            --source installer/install.sh \
+            --bucket "${S3_BUCKET}" \
+            --receipt /tmp/installer-publish-dev.json
 
-      - name: Copy that object to the /install alias key (server-side, never a second upload)
+      - name: Invalidate dev installer CloudFront path
         shell: bash
         run: |
           set -euo pipefail
-          # S3 CopyObject: the alias body is the canonical object's body by
-          # construction. --metadata-directive REPLACE is required to keep the
-          # shellscript content-type on a key with no extension, which the CLI
-          # would otherwise guess as binary/octet-stream.
-          aws s3 cp \
-            "s3://${S3_BUCKET}/install.sh" \
-            "s3://${S3_BUCKET}/install" \
-            --metadata-directive REPLACE \
-            --content-type "${INSTALLER_CONTENT_TYPE}" \
-            --cache-control "${INSTALLER_CACHE_CONTROL}"
-
-      - name: Assert both keys are byte-identical
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Both objects are single-part uploads of the same small file, so
-          # ETag is the MD5 of the body and comparing them proves byte
-          # identity. Sizes are printed too, because size is the symptom the
-          # drift was originally caught by.
-          #
-          # Each head-object goes into its own assignment rather than inline
-          # into `read`: a command substitution that dies inside a here-string
-          # leaves `read` exiting 0 with empty fields, and two empty strings
-          # compare equal — an assertion that passes precisely when it cannot
-          # see anything. `VAR=$(...)` under `set -e` aborts on failure, and
-          # the emptiness guard below covers the rest.
-          CANON=$(aws s3api head-object \
-            --bucket "${S3_BUCKET}" --key "install.sh" \
-            --query '[ETag,ContentLength]' --output text)
-          ALIAS=$(aws s3api head-object \
-            --bucket "${S3_BUCKET}" --key "install" \
-            --query '[ETag,ContentLength]' --output text)
-
-          read -r CANON_ETAG CANON_SIZE <<<"${CANON}"
-          read -r ALIAS_ETAG ALIAS_SIZE <<<"${ALIAS}"
-
-          echo "install.sh  etag=${CANON_ETAG:-<none>} size=${CANON_SIZE:-<none>}"
-          echo "install     etag=${ALIAS_ETAG:-<none>} size=${ALIAS_SIZE:-<none>}"
-
-          if [ -z "${CANON_ETAG:-}" ] || [ -z "${ALIAS_ETAG:-}" ]; then
-            echo "::error::could not read an ETag for one or both installer keys — refusing to report identity we did not verify." >&2
-            exit 1
-          fi
-
-          if [ "${CANON_ETAG}" != "${ALIAS_ETAG}" ]; then
-            echo "::error::install.sh and its /install alias are NOT byte-identical. The alias must be a copy of the canonical object, never a separate upload." >&2
-            exit 1
-          fi
-          echo "Both keys serve one identical object."
-
-      - name: Invalidate both CloudFront paths
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Invalidated together — a partial invalidation is exactly the state
-          # where the two URLs disagree for a cache lifetime.
           aws cloudfront create-invalidation \
             --distribution-id "${CF_DISTRIBUTION_ID}" \
-            --paths "/install.sh" "/install"
+            --paths "/dev/install.sh"
 
   # ---------------------------------------------------------------------------
   # ENS-538 — notify the release orchestrator that this tag has finished

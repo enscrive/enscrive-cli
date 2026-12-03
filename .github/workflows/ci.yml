@@ -177,6 +177,12 @@ jobs:
           retention-days: 7
       - name: Test aggregate publication protocol (offline)
         run: python3 -m unittest discover -s scripts -p test_publish_pinset.py -v
+      - name: Test installer channels and --local mode (offline)
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          sh installer/test_install.sh
+          python3 -m unittest discover -s scripts -p test_installer.py -v
 
   clippy:
     name: clippy
