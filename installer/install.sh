@@ -1,19 +1,31 @@
 #!/bin/sh
 # ENS-81 CLI-REL-010: enscrive CLI installer
 #
-# Canonical public install command:
-#   curl -fsSL https://install.enscrive.io/install.sh | sh
+# Canonical per-channel install commands:
+#   prod (public):  curl -fsSL https://install.enscrive.io/install.sh | sh
+#   stage:          curl -fsSL https://install.enscrive.io/stage/install.sh | sh
+#   dev:            curl -fsSL https://install.enscrive.io/dev/install.sh | sh
 #
 # install.enscrive.io is a public alias on CloudFront distribution
 # EWE9BH1POOS0A fronting s3://enscrive-install-artifacts-dev. WAF was
 # dropped 2026-04-27; the path is open from anywhere on Earth.
 #
-# Publishing is automated — do NOT hand-upload this file. The `publish-installer`
-# job in .github/workflows/release.yml writes ONE object to the `install.sh` key
-# and server-side-copies it to the extensionless `install` alias key, so the two
-# cannot drift. (They had drifted, to different byte counts, under the previous
-# manual `aws s3 cp` flow.) `install.sh` is the canonical key; `install` is an
-# alias retained only for one-liners already in the wild.
+# Publishing & channel promotion are automated — do NOT hand-upload this file:
+#   - Normal releases (.github/workflows/release.yml, `publish-installer`)
+#     publish ONLY `/dev/install.sh` (pointing at `releases/dev/latest.json`).
+#     Merging or tagging on `main` NEVER overwrites public `/install.sh`.
+#   - Stage promotion (.github/workflows/manifest.yml with channel=stage)
+#     fetches the tested `/dev/install.sh` from S3, deterministically rewrites
+#     ONLY the single `DEFAULT_MANIFEST_URL` line to `releases/stage/latest.json`
+#     via scripts/installer_channel.py (verifying byte-for-byte body identity
+#     and SHA-256 readback), and publishes `/stage/install.sh`.
+#   - Prod promotion (.github/workflows/manifest.yml with channel=prod)
+#     fetches `/stage/install.sh`, rewrites ONLY `DEFAULT_MANIFEST_URL` to
+#     `releases/prod/latest.json` with the same SHA-256 verification, publishes
+#     `/install.sh`, and server-side-copies it to the extensionless `/install`
+#     alias key (asserting identical ETag + SHA-256 so the two cannot drift).
+#     `install.sh` is the canonical key; `install` is an alias retained only
+#     for one-liners already in the wild.
 #
 # Design decision — CLI-only install (ENS-81 resolved):
 #   install.sh fetches ONLY the `enscrive` CLI binary.  The three service binaries
@@ -29,6 +41,9 @@
 #   --target=<triple>     Override platform detection (e.g. for cross-machine prep)
 #   --prefix=<dir>        Override install directory (default: ~/.local/bin)
 #   --manifest-url=<url>  Override manifest URL (used by smoke tests and CI)
+#   --local               Accept an unsigned locally built binary ONLY when the
+#                         manifest (and binary) URL host is strictly localhost,
+#                         127.0.0.1, or [::1]. SHA-256 is still verified.
 #   --insecure            Skip cosign verification (DANGEROUS — see below, ENS-82/ENS-1014)
 #
 # cosign verification is MANDATORY by default (ENS-82 keyless signing via
@@ -36,7 +51,9 @@
 # install.enscrive.io has no WAF (see above) — verification is the only
 # thing standing between a tampered/unsigned binary and an unattended
 # `curl | sh`. Missing cosign, a missing bundle, or a failed verification
-# now HARD-FAILS the install. `--insecure` is the sole documented bypass.
+# now HARD-FAILS the install. `--local` skips cosign ONLY for strict
+# localhost URLs (still enforcing SHA-256); `--insecure` is the sole general
+# bypass.
 #
 # Supported platforms (Rust target triples):
 #   x86_64-unknown-linux-gnu   Linux  x86_64 (glibc — default for non-musl Linux)
@@ -49,6 +66,14 @@ set -eu
 
 # ---------------------------------------------------------------------------
 # Defaults
+#
+# CHANNEL PARAMETERIZATION CONTRACT:
+# The `DEFAULT_MANIFEST_URL` assignment directly below MUST remain a single
+# canonical line of the form:
+#   DEFAULT_MANIFEST_URL="https://install.enscrive.io/releases/<channel>/latest.json"
+# In git this points at `dev`. scripts/installer_channel.py rewrites ONLY this
+# single line during dev -> stage -> prod promotion and verifies byte-for-byte
+# identity of the rest of the script.
 # ---------------------------------------------------------------------------
 DEFAULT_MANIFEST_URL="https://install.enscrive.io/releases/dev/latest.json"
 DEFAULT_PREFIX="$HOME/.local/bin"
@@ -56,6 +81,7 @@ MANIFEST_URL="${ENSCRIVE_MANIFEST_URL:-$DEFAULT_MANIFEST_URL}"
 PREFIX="${ENSCRIVE_INSTALL_PREFIX:-$DEFAULT_PREFIX}"
 TARGET_OVERRIDE=""
 INSECURE=0
+LOCAL=0
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -65,6 +91,7 @@ for arg in "$@"; do
         --target=*)   TARGET_OVERRIDE="${arg#--target=}" ;;
         --prefix=*)   PREFIX="${arg#--prefix=}" ;;
         --manifest-url=*) MANIFEST_URL="${arg#--manifest-url=}" ;;
+        --local)      LOCAL=1 ;;
         --insecure)   INSECURE=1 ;;
         --help|-h)
             cat <<'USAGE'
@@ -74,13 +101,18 @@ Options:
   --target=<triple>     Override platform detection
   --prefix=<dir>        Install directory (default: ~/.local/bin)
   --manifest-url=<url>  Override manifest URL (for testing/CI)
+  --local               Accept an unsigned locally built binary ONLY when the
+                        manifest URL host is strictly localhost, 127.0.0.1, or
+                        [::1] (SHA-256 checksum is still verified)
   --insecure            Skip cosign bundle verification (DANGEROUS, ENS-82/ENS-1014)
   --help                Show this message
 
 cosign bundle verification is mandatory by default. Missing cosign, a
 missing/undownloadable .bundle, or a failed verification will abort the
-install with a non-zero exit code. Pass --insecure only if you explicitly
-accept the risk of installing an unverified binary.
+install with a non-zero exit code. For local development against a localhost
+manifest server, pass --local with --manifest-url=http://127.0.0.1:<port>/...
+(SHA-256 is still enforced). Pass --insecure only if you explicitly accept
+the risk of installing an unverified remote binary.
 USAGE
             exit 0
             ;;
@@ -99,6 +131,105 @@ require_cmd() {
         echo "error: missing required command: $1" >&2
         exit 1
     fi
+}
+
+# Strict localhost URL validation for --local mode (pure POSIX sh).
+# Accepts ONLY http:// or https:// URLs whose authority has:
+#   - no userinfo (`@`), no percent-encoding (`%`), no backslashes, no whitespace/control chars
+#   - host strictly `localhost` (ASCII case-insensitive), `127.0.0.1`, or `[::1]`
+#   - optional numeric port in 1..65535 (no leading zero, no empty port)
+is_localhost_url() {
+    _url="$1"
+
+    # Reject empty string, ASCII control chars (incl. tab/CR/LF), spaces, or backslashes.
+    # Uses `tr` + a trailing sentinel instead of `case` `[[:space:]]` because some
+    # POSIX /bin/sh (dash) builds do not support bracket character classes.
+    _cleaned="$(printf '%sx' "$_url" | LC_ALL=C tr -d '\000-\037\177 ')"
+    if [ -z "$_url" ] || [ "$_cleaned" != "${_url}x" ]; then
+        return 1
+    fi
+    case "$_url" in
+        *\\*)
+            return 1
+            ;;
+    esac
+
+    # Require explicit http:// or https:// scheme.
+    case "$_url" in
+        *://*)
+            _scheme="${_url%%://*}"
+            _rest="${_url#*://}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    case "$_scheme" in
+        [Hh][Tt][Tt][Pp]|[Hh][Tt][Tt][Pp][Ss]) ;;
+        *) return 1 ;;
+    esac
+
+    # Authority is everything up to the earliest '/', '?', or '#'.
+    _authority="${_rest%%/*}"
+    _authority="${_authority%%\?*}"
+    _authority="${_authority%%#*}"
+
+    # Reject empty authority, userinfo ('@'), or percent-encoding ('%').
+    case "$_authority" in
+        ""|*@*|*%*)
+            return 1
+            ;;
+    esac
+
+    # Split authority into host and optional port.
+    _has_port=0
+    case "$_authority" in
+        "["*"]")
+            _host="$_authority"
+            _port=""
+            ;;
+        "["*"]":*)
+            _host="${_authority%%"]:"*}]"
+            _port="${_authority#*"]":}"
+            _has_port=1
+            ;;
+        "["*)
+            return 1
+            ;;
+        *:*)
+            _host="${_authority%%:*}"
+            _port="${_authority#*:}"
+            _has_port=1
+            ;;
+        *)
+            _host="$_authority"
+            _port=""
+            ;;
+    esac
+
+    # Host must be strictly localhost, 127.0.0.1, or [::1].
+    case "$_host" in
+        [Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127.0.0.1|"[::1]")
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    # If a port delimiter was present, validate port is ASCII digits in 1..65535.
+    if [ "$_has_port" -eq 1 ]; then
+        case "$_port" in
+            ""|*[!0123456789]*|0*)
+                return 1
+                ;;
+        esac
+        if [ "${#_port}" -gt 5 ] || [ "$_port" -gt 65535 ]; then
+            return 1
+        fi
+    fi
+
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -263,6 +394,20 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# --local localhost-only guard (fail closed before any network access)
+# ---------------------------------------------------------------------------
+if [ "$LOCAL" -eq 1 ]; then
+    if ! is_localhost_url "$MANIFEST_URL"; then
+        echo "" >&2
+        echo "error: --local is ONLY permitted with a localhost manifest URL." >&2
+        echo "  rejected manifest URL: $MANIFEST_URL" >&2
+        echo "  allowed hosts: localhost, 127.0.0.1, [::1] (http:// or https:// only)" >&2
+        echo "" >&2
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # Prerequisites
 # ---------------------------------------------------------------------------
 require_cmd curl
@@ -291,7 +436,13 @@ BINARY_TMP="$TMPDIR_WORK/enscrive"
 # Fetch manifest
 # ---------------------------------------------------------------------------
 echo "Fetching manifest from $MANIFEST_URL ..."
-curl -fsSL "$MANIFEST_URL" -o "$MANIFEST_PATH"
+if [ "$LOCAL" -eq 1 ]; then
+    # Refuse redirects in --local mode so a localhost server cannot redirect
+    # an unsigned install to a remote host.
+    curl -fsSL --max-redirs 0 --proto '=http,https' "$MANIFEST_URL" -o "$MANIFEST_PATH"
+else
+    curl -fsSL "$MANIFEST_URL" -o "$MANIFEST_PATH"
+fi
 
 # ---------------------------------------------------------------------------
 # Parse url + sha256 from manifest
@@ -310,16 +461,33 @@ if [ -z "$EXPECTED_SHA" ]; then
     exit 1
 fi
 
+if [ "$LOCAL" -eq 1 ]; then
+    if ! is_localhost_url "$BINARY_URL"; then
+        echo "" >&2
+        echo "error: --local refuses to download an unsigned binary from a non-localhost URL." >&2
+        echo "  rejected binary URL: $BINARY_URL" >&2
+        echo "  allowed hosts: localhost, 127.0.0.1, [::1] (http:// or https:// only)" >&2
+        echo "" >&2
+        exit 1
+    fi
+fi
+
 # ---------------------------------------------------------------------------
 # Download binary
 # ---------------------------------------------------------------------------
 echo "Downloading enscrive ($TARGET) ..."
-curl -fSL --retry 3 --retry-delay 2 --max-time 0 \
-    --progress-bar \
-    "$BINARY_URL" -o "$BINARY_TMP"
+if [ "$LOCAL" -eq 1 ]; then
+    curl -fSL --max-redirs 0 --proto '=http,https' --retry 3 --retry-delay 2 --max-time 0 \
+        --progress-bar \
+        "$BINARY_URL" -o "$BINARY_TMP"
+else
+    curl -fSL --retry 3 --retry-delay 2 --max-time 0 \
+        --progress-bar \
+        "$BINARY_URL" -o "$BINARY_TMP"
+fi
 
 # ---------------------------------------------------------------------------
-# SHA256 verification (mandatory)
+# SHA256 verification (mandatory — enforced in ALL modes including --local)
 # ---------------------------------------------------------------------------
 echo "Verifying SHA256 ..."
 ACTUAL_SHA="$(sha256_file "$BINARY_TMP")"
@@ -343,7 +511,9 @@ echo "SHA256 OK."
 #
 # Missing cosign, a missing/undownloadable bundle, or a failed verification
 # now HARD-FAILS the install (non-zero exit, nothing is installed). The only
-# bypass is the documented --insecure flag, which prints a loud warning.
+# bypasses are `--local` (strictly localhost/127.0.0.1/[::1] manifest and
+# binary URLs, still enforcing SHA-256) and `--insecure` (prints a loud
+# warning).
 #
 # The identity regexp below is the same pin enscrive-deploy applies when it
 # verifies fleet components (src/signature.rs::identity_regexp) — anchored at
@@ -382,6 +552,8 @@ if [ "$INSECURE" -eq 1 ]; then
     echo "!! understand and accept the supply-chain risk.                        !!" >&2
     echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
     echo "" >&2
+elif [ "$LOCAL" -eq 1 ]; then
+    echo "NOTE: --local mode active for localhost manifest ($MANIFEST_URL); skipping cosign verification (SHA256 verified)." >&2
 else
     if ! command -v cosign >/dev/null 2>&1; then
         echo "" >&2
