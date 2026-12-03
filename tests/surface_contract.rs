@@ -254,3 +254,160 @@ fn contract_coverage_report() {
     }
     eprintln!();
 }
+
+/// Walk the compiled `enscrive` binary's `--help` tree and collect every
+/// leaf subcommand path (e.g. `"voices update"`, `"eval-defs runs list"`).
+fn collect_cli_leaf_commands() -> std::collections::BTreeSet<String> {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    fn help_for(path: &[String]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_enscrive"))
+            .args(path)
+            .arg("--help")
+            .output()
+            .expect("spawn enscrive binary");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn subcommands(help: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut in_block = false;
+        for line in help.lines() {
+            if line.starts_with("Commands:") {
+                in_block = true;
+                continue;
+            }
+            if in_block {
+                if line.ends_with(':') && !line.starts_with(' ') {
+                    break;
+                }
+                let trimmed = line.trim_start();
+                let indent = line.len() - trimmed.len();
+                if indent == 2
+                    && let Some(name) = trimmed.split_whitespace().next()
+                    && name != "help"
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names
+    }
+
+    let mut queue: Vec<Vec<String>> = vec![vec![]];
+    let mut visited: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut leaves: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(path) = queue.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let help = help_for(&path);
+        let subs = subcommands(&help);
+        if subs.is_empty() {
+            if !path.is_empty() {
+                leaves.insert(path.join(" "));
+            }
+        } else {
+            for sub in subs {
+                let mut child = path.clone();
+                child.push(sub);
+                queue.push(child);
+            }
+        }
+    }
+
+    assert!(
+        leaves.len() > 80,
+        "expected >80 leaf commands in CLI binary, found {} — help parser may be broken",
+        leaves.len()
+    );
+    leaves
+}
+
+#[test]
+fn implemented_contract_commands_exist_in_cli_binary() {
+    let contract: Contract =
+        toml::from_str(CONTRACT_TOML).expect("v1-surface-contract.toml must parse");
+    let cli_leaves = collect_cli_leaf_commands();
+
+    let mut drifted = Vec::new();
+    for ep in contract
+        .endpoint
+        .iter()
+        .filter(|e| e.status == "implemented")
+    {
+        if !cli_leaves.contains(ep.cli_command.as_str()) {
+            drifted.push(format!(
+                "  {} {} -> `enscrive {}` (not found in CLI binary)",
+                ep.method, ep.path, ep.cli_command
+            ));
+        }
+    }
+
+    assert!(
+        drifted.is_empty(),
+        "v1-surface-contract.toml lists {} implemented command(s) that do not match any leaf \
+         subcommand in the compiled `enscrive` binary:\n{}",
+        drifted.len(),
+        drifted.join("\n")
+    );
+}
+
+#[test]
+fn deferred_contract_commands_are_not_silently_shipped() {
+    // Explicit allowlist for deferred server endpoints whose CLI name is an
+    // intentionally documented client-side composite rather than a caller of
+    // the deferred raw server endpoint.
+    const COMPOSITE_ALLOWLIST: &[&str] = &["evals import"];
+
+    let contract: Contract =
+        toml::from_str(CONTRACT_TOML).expect("v1-surface-contract.toml must parse");
+    let cli_leaves = collect_cli_leaf_commands();
+
+    let mut stale_deferred = Vec::new();
+    for ep in contract.endpoint.iter().filter(|e| e.status == "deferred") {
+        if COMPOSITE_ALLOWLIST.contains(&ep.cli_command.as_str()) {
+            continue;
+        }
+        if cli_leaves.contains(ep.cli_command.as_str()) {
+            stale_deferred.push(format!(
+                "  {} {} -> `enscrive {}` is marked deferred in v1-surface-contract.toml \
+                 but ships in the CLI binary",
+                ep.method, ep.path, ep.cli_command
+            ));
+        }
+    }
+
+    assert!(
+        stale_deferred.is_empty(),
+        "Found shipped CLI command(s) still marked deferred:\n{}",
+        stale_deferred.join("\n")
+    );
+}
+
+#[test]
+fn put_voices_id_is_implemented_and_matches_cli() {
+    let contract: Contract =
+        toml::from_str(CONTRACT_TOML).expect("v1-surface-contract.toml must parse");
+    let row = contract
+        .endpoint
+        .iter()
+        .find(|e| e.method == "PUT" && e.path == "/v1/voices/{id}")
+        .expect("PUT /v1/voices/{id} must exist in v1-surface-contract.toml");
+    assert_eq!(row.status, "implemented");
+    assert_eq!(row.cli_command, "voices update");
+    let cli_leaves = collect_cli_leaf_commands();
+    assert!(
+        cli_leaves.contains("voices update"),
+        "`enscrive voices update` must be shipped in the CLI binary"
+    );
+}

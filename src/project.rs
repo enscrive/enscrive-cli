@@ -587,7 +587,9 @@ pub fn print_init_summary(data: &serde_json::Value) {
     println!("    Any enscrive command run in this tree targets this project automatically —");
     println!("    no API key, no --profile, no --endpoint.");
     println!();
-    println!("      remember   enscrive ingest documents --corpus-id <CORPUS_ID> --content \"...\"");
+    println!(
+        "      remember   enscrive ingest documents --corpus-id <CORPUS_ID> --mode replace --content \"...\""
+    );
     println!("      recall     enscrive search --query \"...\"");
     println!(
         "      retire     enscrive corpus document delete --corpus-id <CORPUS_ID> --document-id <DOCUMENT_ID>"
