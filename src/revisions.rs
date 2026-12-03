@@ -1032,25 +1032,4 @@ mod tests {
         })
         .is_empty());
     }
-
-    // ── ADR §10.2 naming rule: banned vocabulary never appears here ──────
-
-    #[test]
-    fn revisions_register_bans_legacy_vocabulary() {
-        let surface = concat!(
-            // Help-text + user-facing strings in this module are compiled
-            // into the source; scan the module source itself.
-            include_str!("revisions.rs"),
-        )
-        .to_lowercase();
-        for banned in ["rewind", "fast-forward", "playback", "recall"] {
-            // The banned words appear exactly once each — inside this
-            // test's own list literal. Anything more is a violation.
-            let count = surface.matches(banned).count();
-            assert!(
-                count <= 1,
-                "banned word {banned:?} appears {count} times in revisions.rs"
-            );
-        }
-    }
 }

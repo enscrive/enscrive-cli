@@ -89,9 +89,9 @@ jobs:
           cli_fixture_evidence="$(mktemp -d "$RUNNER_TEMP/ens5903-ci-XXXXXX")"
           chmod 0700 "$cli_fixture_evidence"
           echo "CLI_FIXTURE_EVIDENCE=$cli_fixture_evidence" >> "$GITHUB_ENV"
-      - name: Existing ordinary Cargo tests with retained evidence
+      - name: Ordinary Cargo tests
         timeout-minutes: 22
-        run: python3 scripts/cli_auth_ci.py ordinary --repo "$GITHUB_WORKSPACE" --evidence "$CLI_FIXTURE_EVIDENCE"
+        run: cargo test --locked
       - name: Provider-free CLI fixture helper controls
         timeout-minutes: 2
         run: python3 -m unittest discover -s scripts -p test_cli_auth_ci.py -v
@@ -113,6 +113,11 @@ jobs:
           path: ${{ env.CLI_FIXTURE_EVIDENCE }}
           if-no-files-found: warn
           retention-days: 7
+      - name: Cache pinned cosign verifier and public signature fixtures
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cosign-cache
+          key: cosign-v3.1.1-pinset-f42a3557-ae1ecd212663f369
       - name: Prepare pinned public signature fixtures
         timeout-minutes: 4
         shell: bash
@@ -122,15 +127,30 @@ jobs:
           crypto_root="$(mktemp -d "$RUNNER_TEMP/ens5913-crypto-XXXXXXXX")"
           mkdir "$crypto_root/inputs" "$crypto_root/output"
           pin=f42a35577c824eff67254f640386b7d6b686297ee2213b6e088758d274db8c58
-          origin="https://developer.enscrive.io/pinsets/sha256/$pin"
-          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 --max-filesize 4194304 -o "$crypto_root/inputs/manifest.json" "$origin/manifest.json"
-          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 --max-filesize 4194304 -o "$crypto_root/inputs/manifest.bundle" "$origin/manifest.bundle"
+          bundle_sha=20291e9dbd552a2666b0fb191e1cc20c95392413e800055eca10a17f36c96a14
+          cosign_sha=ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc
+          cosign_cache_dir="$RUNNER_TEMP/cosign-cache"
+          mkdir -p "$cosign_cache_dir"
+          manifest_cached="$cosign_cache_dir/manifest.json"
+          bundle_cached="$cosign_cache_dir/manifest.bundle"
+          if ! printf '%s  %s\n' "$pin" "$manifest_cached" | sha256sum --check --status 2>/dev/null; then
+            curl --fail --silent --show-error --connect-timeout 10 --max-time 60 --max-filesize 262144 -o "$manifest_cached" "https://developer.enscrive.io/pinsets/sha256/$pin/manifest.json"
+          fi
+          if ! printf '%s  %s\n' "$bundle_sha" "$bundle_cached" | sha256sum --check --status 2>/dev/null; then
+            curl --fail --silent --show-error --connect-timeout 10 --max-time 60 --max-filesize 262144 -o "$bundle_cached" "https://developer.enscrive.io/pinsets/sha256/$pin/manifest.bundle"
+          fi
+          cp "$manifest_cached" "$crypto_root/inputs/manifest.json"
+          cp "$bundle_cached" "$crypto_root/inputs/manifest.bundle"
           # Existing consumer fixture uses independently trusted cosign3.1.1.
           # This does not change the release pipeline's cosign2.5.2 signer.
-          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 --max-filesize 150000000 -o "$crypto_root/cosign" https://github.com/sigstore/cosign/releases/download/v3.1.1/cosign-linux-amd64
+          cosign_cached="$cosign_cache_dir/cosign-v3.1.1-linux-amd64"
+          if ! printf '%s  %s\n' "$cosign_sha" "$cosign_cached" | sha256sum --check --status 2>/dev/null; then
+            curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 --max-filesize 150000000 -o "$cosign_cached" https://github.com/sigstore/cosign/releases/download/v3.1.1/cosign-linux-amd64
+          fi
+          cp "$cosign_cached" "$crypto_root/cosign"
           printf '%s  %s\n' "$pin" "$crypto_root/inputs/manifest.json" | sha256sum --check --status
-          printf '%s  %s\n' 20291e9dbd552a2666b0fb191e1cc20c95392413e800055eca10a17f36c96a14 "$crypto_root/inputs/manifest.bundle" | sha256sum --check --status
-          printf '%s  %s\n' ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc "$crypto_root/cosign" | sha256sum --check --status
+          printf '%s  %s\n' "$bundle_sha" "$crypto_root/inputs/manifest.bundle" | sha256sum --check --status
+          printf '%s  %s\n' "$cosign_sha" "$crypto_root/cosign" | sha256sum --check --status
           chmod 0700 "$crypto_root/cosign"
           printf 'ENS5913_REAL_INPUTS=%s\nENS5913_REAL_OUTPUT=%s\nENSCRIVE_COSIGN_BIN=%s\n' "$crypto_root/inputs" "$crypto_root/output" "$crypto_root/cosign" >> "$GITHUB_ENV"
       - name: Real signed-aggregate positive and negative proof

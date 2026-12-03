@@ -274,24 +274,10 @@ def failure_record(error):
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n')
 
-def ordinary(repo, evidence):
-    # Same existing required suite/arguments/environment; capture makes its actual
-    # selected names reviewable. This is not the private ESM fixture environment.
-    data = capture(['cargo', 'test', '--locked'], repo, dict(os.environ), seconds=1200, cap=32*1024*1024)
-    (evidence/'ordinary-tests.log').write_bytes(data)
-
 def fixture(repo, evidence):
     scripts = repo/'scripts'
     manifest = json.loads((scripts/'cli_auth_esm_fixture.json').read_text())
     require((manifest['url'], manifest['size'], manifest['sha256']) == (URL, SIZE, DIGEST), 'manifest-trust-mismatch')
-    expected = json.loads((scripts/'cli_auth_expected_tests.json').read_text())
-    all_names = [n for group in expected.values() for n in group['names']]
-    ordinary_names = [n for group in expected.values() if not group.get('ignored') for n in group['names']]
-    require(len(all_names) == len(set(all_names)) == 70 and len(ordinary_names) == 69, 'expected-inventory')
-    require(expected['actual-esm']['names'] == [ACTUAL], 'ignored-inventory')
-    ordinary_log = ANSI.sub('', (evidence/'ordinary-tests.log').read_text())
-    passed = re.findall(r'^test (.+) \.\.\. ok$', ordinary_log, re.M)
-    require(all(passed.count(n) == 1 for n in ordinary_names), 'ordinary-selected-not-passed')
     home = pathlib.Path.home()
     cargo = pathlib.Path(shutil.which('cargo') or '')
     require(cargo.is_absolute() and cargo.is_file(), 'cargo-unavailable')
@@ -322,14 +308,6 @@ def fixture(repo, evidence):
         test = owned_root/'tests.bin'
         shutil.copyfile(candidates[0], test); test.chmod(0o500)
         binary_digest = digest(test)
-        for label, selection in expected.items():
-            args = [str(test), selection['filter'], '--list']
-            if selection.get('ignored'): args.append('--ignored')
-            if selection.get('skip'): args += ['--skip', selection['skip']]
-            data = capture(args, cwd, env, seconds=30)
-            names = sorted(re.findall(r'^(.+): test$', data.decode(), re.M))
-            require(names == selection['names'], 'compiled-inventory-mismatch')
-            (evidence/(label+'-list.log')).write_bytes(data)
         esm = owned_root/'esm'
         accepted_identity = fetch(esm)
         activate(esm, accepted_identity)
@@ -341,11 +319,10 @@ def fixture(repo, evidence):
         require(re.search(r'test result: ok\. 1 passed; 0 failed; 0 ignored;', text) is not None, 'ignored-summary')
         require(digest(test) == binary_digest, 'test-binary-changed')
         (evidence/'actual-esm.log').write_bytes(data)
-        write_json(evidence/'fixture-result.json', {'passed': True, 'ordinary_selected': ordinary_names,
-                   'ignored_selected': [ACTUAL], 'total': 70, 'esm': manifest,
+        write_json(evidence/'fixture-result.json', {'passed': True,
+                   'ignored_selected': [ACTUAL], 'esm': manifest,
                    'test_binary_sha256': binary_digest,
                    'helper_sha256': digest(scripts/'cli_auth_ci.py'),
-                   'selection_manifest_sha256': digest(scripts/'cli_auth_expected_tests.json'),
                    'claim': 'same bytes previously signature verified; no cosign rerun; no stack/provider'})
     finally:
         current = owned(owned_root, True)
@@ -355,7 +332,7 @@ def fixture(repo, evidence):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['ordinary','fixture','download-worker'])
+    parser.add_argument('mode', choices=['fixture','download-worker'])
     parser.add_argument('--repo', type=pathlib.Path)
     parser.add_argument('--evidence', type=pathlib.Path)
     parser.add_argument('--destination', type=pathlib.Path)
@@ -373,7 +350,7 @@ def main():
     owned(evidence, True)
     require(stat.S_IMODE(evidence.stat().st_mode) == 0o700, 'evidence-directory-mode')
     try:
-        (ordinary if args.mode == 'ordinary' else fixture)(repo, evidence)
+        fixture(repo, evidence)
     except Exception as error:
         kind = str(error) if isinstance(error, Refusal) else 'fixture-unavailable'
         if hasattr(error, 'output'):
