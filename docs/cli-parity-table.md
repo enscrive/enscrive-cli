@@ -125,9 +125,9 @@ Status: ✅ implemented (CLI command exists + wired to this endpoint) · ⛔ def
 
 | Command | Verb · `/v1` path | Status | Plan | Notes |
 |---|---|---|---|---|
-| `voices diff` | GET `/v1/voices/{id}/diff` | ✅ | professional | EV-011 — diff a voice against an earlier version |
-| `voices diff-cost` | GET `/v1/voices/{id}/diff-cost` | ✅ | professional | EV-012 — estimate money + time cost of applying the diff |
-| `voices diff-proposal` | POST `/v1/voices/{id}/diff-proposal` | ✅ | professional | EV-011 — diff live voice against a proposed config |
+| `voices diff2 diff` | GET `/v1/voices/{id}/diff` | ✅ | professional | EV-011 — diff a voice against an earlier version |
+| `voices diff2 diff-cost` | GET `/v1/voices/{id}/diff-cost` | ✅ | professional | EV-012 — estimate money + time cost of applying the diff |
+| `voices diff2 diff-proposal` | POST `/v1/voices/{id}/diff-proposal` | ✅ | professional | EV-011 — diff live voice against a proposed config |
 
 ## Segmentation Templates
 
@@ -192,14 +192,14 @@ Status: ✅ implemented (CLI command exists + wired to this endpoint) · ⛔ def
 | `eval-defs get` | GET `/v1/eval-defs/{id}` | ✅ | professional | EV-013 — fetch a single eval definition |
 | `eval-defs delete` | DELETE `/v1/eval-defs/{id}` | ✅ | professional | EV-013 — soft-archive an eval definition |
 | `eval-defs run` | POST `/v1/eval-defs/{id}/runs` | ✅ | professional | EV-013 — trigger a run and poll until terminal |
-| `eval-runs list` | GET `/v1/eval-defs/{id}/runs` | ✅ | professional | EV-013 — list all runs for an eval definition |
+| `eval-defs runs list` | GET `/v1/eval-defs/{id}/runs` | ✅ | professional | EV-013 — list all runs for an eval definition |
 
 ## Evals 2.0: Eval Runs (EV-013)
 
 | Command | Verb · `/v1` path | Status | Plan | Notes |
 |---|---|---|---|---|
-| `eval-runs get` | GET `/v1/eval-runs/{id}` | ✅ | professional | EV-013 — aggregate metrics + status for a single run |
-| `eval-runs diagnose` | GET `/v1/eval-runs/{id}/queries` | ✅ | professional | EV-013 — per-query details sorted worst-first (diagnose view) |
+| `eval-defs runs get` | GET `/v1/eval-runs/{id}` | ✅ | professional | EV-013 — aggregate metrics + status for a single run |
+| `eval-defs runs diagnose` | GET `/v1/eval-runs/{id}/queries` | ✅ | professional | EV-013 — per-query details sorted worst-first (diagnose view) |
 
 ## Evals 2.0: Publications (EV-017)
 

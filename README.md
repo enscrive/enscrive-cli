@@ -20,7 +20,7 @@ One binary. Same commands either way.
 
 ## Install
 
-### One-liner (beta channel)
+### One-liner
 
 ```sh
 curl -fsSL https://install.enscrive.io/install.sh | sh
@@ -28,16 +28,16 @@ curl -fsSL https://install.enscrive.io/install.sh | sh
 
 Installs the `enscrive` CLI binary to `~/.local/bin/enscrive`. No sudo required.
 
+**Channels:**
+- Production (default): `https://install.enscrive.io/install.sh`
+- Stage: `https://install.enscrive.io/stage/install.sh`
+- Dev: `https://install.enscrive.io/dev/install.sh`
+
 **Platforms published today: `x86_64-unknown-linux-gnu` only.** The installer detects
 `aarch64` Linux, musl, and both macOS architectures, and will install them as soon as
 they are released — but the release pipeline currently builds the one Linux target, so
 on any other platform the one-liner will tell you no binary is available. Build from
 source (below) works everywhere Rust does.
-
-> **Dev channel note.** `https://install.enscrive.io/install.sh` is the canonical install
-> URL and serves the `dev` channel. A shorter GA one-liner at `https://enscrive.io/install`
-> is planned but **not provisioned — that URL does not resolve today** (tracked in ENS-81).
-> Use the canonical URL above until this note says otherwise.
 
 **Options:**
 
@@ -50,7 +50,10 @@ curl -fsSL https://install.enscrive.io/install.sh | sh -s -- --prefix=/usr/local
 # this flag is here for cross-machine prep once more targets ship.
 curl -fsSL https://install.enscrive.io/install.sh | sh -s -- --target=x86_64-unknown-linux-gnu
 
-# Skip cosign bundle verification (debug only)
+# Install an unsigned local dev build from a strict localhost server (SHA-256 still verified)
+curl -fsSL http://127.0.0.1:8080/install.sh | sh -s -- --local --manifest-url=http://127.0.0.1:8080/latest.json
+
+# Skip cosign bundle verification (debug only — NOT recommended)
 curl -fsSL https://install.enscrive.io/install.sh | sh -s -- --insecure
 ```
 
@@ -107,16 +110,28 @@ systemctl --user enable --now podman.socket
 
 To use Docker instead, install Docker Engine + the Compose plugin — [docs.docker.com/engine/install](https://docs.docker.com/engine/install/) — and add yourself to the `docker` group (`sudo usermod -aG docker $USER`, then log out/in or run `newgrp docker`). Rootless Podman needs no group membership.
 
-Then:
+Then run the **60-second local quickstart**:
 
 ```bash
+# 0. Initialize and start your local stack
 enscrive init --mode self-managed \
   --openai-api-key sk-... \
   --set-default
-
 enscrive start
-enscrive status
+
+# 1. Create a corpus and ingest locally
+enscrive corpus ensure --name notes --embedding-model text-embedding-3-small
+enscrive ingest documents --corpus-id notes --document-id hello \
+  --content "Enscrive gives agents persistent semantic memory." --mode replace
+
+# 2. Search locally
+enscrive search --corpus notes --query "persistent semantic memory"
+
+# 3. Ready for cloud? Switch to api.enscrive.io in 1 line (same commands, zero code changes)
+enscrive init --mode managed --endpoint https://api.enscrive.io --api-key <YOUR_API_KEY> --set-default
 ```
+
+Check stack health at any time with `enscrive status` or `enscrive health`.
 
 `init` walks you through missing provider configuration interactively if you don't pass flags. You can mix providers:
 
@@ -164,7 +179,7 @@ enscrive init            Configure a managed or self-hosted profile
 enscrive start           Start the local self-hosted stack
 enscrive stop            Stop the local self-hosted stack
 enscrive status          Resolved profile and local stack status
-enscrive health          Check stack health through /health
+enscrive health          Check stack health through /v1/health
 enscrive bootstrap       Re-run tenant/key bootstrap on a running stack
 enscrive project init    Give this directory its own isolated memory
 ```
@@ -225,7 +240,7 @@ enscrive admin           Operator admin surface (requires Admin capability)
 
 ## Configuration
 
-Profiles live at `~/.config/enscrive/profiles.toml`. You can have multiple profiles (e.g., one per managed tenant, one for local dev) and switch between them with `enscrive init --profile NAME --set-default ...`.
+Profiles live at `~/.config/enscrive/profiles.toml`. You can have multiple profiles (e.g., one per managed tenant, one for local dev) and switch between them with `enscrive init --profile-name NAME --set-default ...`.
 
 Set once and forget:
 
@@ -234,7 +249,7 @@ Set once and forget:
 enscrive --profile my-tenant corpus list
 
 # Switch default
-enscrive init --profile local --set-default --mode self-managed ...
+enscrive init --profile-name local --set-default --mode self-managed ...
 ```
 
 Runtime state (Docker Compose volumes, container IDs, logs) for self-hosted profiles lives at `~/.local/share/enscrive/runtime/<profile>/`.

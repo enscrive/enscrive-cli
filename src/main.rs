@@ -120,7 +120,7 @@ enum Commands {
         sub: ProjectSubcommand,
     },
 
-    /// Check stack health through /health
+    /// Check stack health through /v1/health
     Health,
 
     /// Search corpora through /v1/search
@@ -398,11 +398,8 @@ struct InitArgs {
     #[arg(long, default_value_t = false)]
     set_default: bool,
 
-    /// Override the release manifest URL. Defaults to the dev channel at
-    /// `https://developer.enscrive.io/releases/dev/latest.json` (same
-    /// distribution as `install.sh`); will be re-pointed once production
-    /// CloudFront is provisioned. Supports `file://`
-    /// for offline harnesses. Also reads `ENSCRIVE_MANIFEST_URL`.
+    /// Override the release manifest URL (defaults to the configured release
+    /// channel manifest). Also reads `ENSCRIVE_MANIFEST_URL`.
     #[arg(long = "manifest-url", env = "ENSCRIVE_MANIFEST_URL")]
     manifest_url: Option<String>,
 
@@ -2814,37 +2811,13 @@ fn require_managed_confirmation(
     }
 }
 
-/// ENS-145: human-readable login block emitted after `enscrive start`
-/// succeeds. Reads credentials out of the success-response JSON so a
-/// custom `ENSCRIVE_LOCAL_DEVELOPER_PASSWORD` override is reflected
-/// rather than hardcoded.
+/// ENS-145: human-readable login block + 3-step quickstart emitted after
+/// `enscrive start` succeeds. Reads credentials and provider config out of the
+/// success-response JSON so custom overrides are reflected dynamically.
 fn print_local_login_block(data: &Value) {
-    let Some(login) = data.get("login") else {
-        return;
-    };
-    let portal = login.get("portal").and_then(|v| v.as_str()).unwrap_or("");
-    let username = login
-        .get("username")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let password = login
-        .get("password")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if portal.is_empty() || username.is_empty() || password.is_empty() {
-        return;
+    if let Some(summary) = local::format_local_start_summary(data) {
+        println!("{summary}");
     }
-    println!();
-    println!("✓ Local stack ready.");
-    println!();
-    println!("Login at {}/auth/login", portal);
-    println!("    username: {}", username);
-    println!("    password: {}", password);
-    println!();
-    println!("Override the password by setting ENSCRIVE_LOCAL_DEVELOPER_PASSWORD");
-    println!("before running `enscrive init`, or by editing the local profile in");
-    println!("~/.config/enscrive/profiles.toml and re-running `enscrive start`.");
-    println!();
 }
 
 fn local_runtime_failure(command: &str, error: String) -> CliResponse {
@@ -4712,7 +4685,14 @@ async fn main() {
             };
 
             match result {
-                Ok(data) => CliResponse::success("init", data).emit(fmt),
+                Ok(data) => {
+                    if matches!(fmt, OutputFormat::Human)
+                        && let Some(summary) = local::format_local_init_summary(&data)
+                    {
+                        println!("{summary}");
+                    }
+                    CliResponse::success("init", data).emit(fmt)
+                }
                 Err(e) => CliResponse::fail("init", e, FailureClass::Bug, EXIT_CONFIG).emit(fmt),
             }
         }
@@ -4852,29 +4832,15 @@ async fn main() {
                                 None => "absent".to_string(),
                             }
                         };
-                        println!("Plan: {plan_str}  License: {license_summary}");
-                        println!("Mode: {mode}");
-                        if let Some(project) = &project_field {
-                            match project.get("error").and_then(|v| v.as_str()) {
-                                Some(error) => println!("Project: unreadable — {error}"),
-                                None => {
-                                    let get = |key: &str| {
-                                        project.get(key).and_then(|v| v.as_str()).unwrap_or("")
-                                    };
-                                    println!(
-                                        "Project: {}  Tenant: {} ({})",
-                                        get("name"),
-                                        get("tenant_name"),
-                                        get("tenant_id")
-                                    );
-                                    // The portal is served by the local
-                                    // stack this project's endpoint points
-                                    // at — the same URL `project init`
-                                    // celebrated.
-                                    println!("Portal: {}", get("endpoint"));
-                                }
-                            }
-                        }
+                        println!(
+                            "{}",
+                            local::format_status_header(
+                                &data,
+                                plan_str,
+                                &license_summary,
+                                project_field.as_ref(),
+                            )
+                        );
                     }
                     OutputFormat::Json => {}
                 }
@@ -9940,7 +9906,8 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
     // -------------------------------------------------------------------------
 
     /// Leaf commands that legitimately have no contract row. Keep this list
-    /// small and audit it whenever the TODO comment points to a ticket.
+    /// minimal — `tier_skip_list_has_no_stale_entries` asserts every entry
+    /// exists in the clap command tree and is not already in `COMMAND_TIERS`.
     const TIER_SKIP_LIST: &[&str] = &[
         // Local / operator / setup commands (no /v1 endpoint).
         "init",
@@ -9948,68 +9915,16 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
         "stop",
         "status",
         "health",
-        // W3 D11: re-runs /local/bootstrap on the local stack, not a /v1
-        // endpoint — no contract row, no tier or plan to gate on.
+        // Re-runs /local/bootstrap on the local stack, not a /v1 endpoint.
         "bootstrap",
-        // app-memory: creates this project's tenant through the local
-        // stack's /local/bootstrap, not a /v1 endpoint, so it carries no
-        // deployment-tier or plan row.
+        // Creates this project's tenant through /local/bootstrap, not /v1.
         "project init",
-        // CLI-TIER-007/008/009: license subcommands write locally; no /v1 endpoint.
+        // License subcommands write locally; no /v1 endpoint.
         "license activate",
         "license status",
         "license deactivate",
-        // Deploy sub-tree — operator-only, never contract-tracked.
-        "deploy init",
-        "deploy status",
-        "deploy render",
-        "deploy fetch",
-        "deploy verify",
-        "deploy apply",
-        "deploy bootstrap",
-        // Composite of `corpus list` + `corpus create` (both any-mode /
-        // free), not its own /v1 endpoint — no contract row to gate on.
+        // Composite of `corpus list` + `corpus create` (both any-mode / free).
         "corpus ensure",
-        // J-004c: corpus detail / history / revert — contract row pending.
-        "corpus get",
-        "corpus revert",
-        "corpus commits",
-        // J-020: vector-space metrics — contract row pending.
-        "corpus metrics",
-        // ENS-104: materialize from dataset — contract row pending.
-        "corpus materialize-from-dataset",
-        // J-024: batch-set + job retry/abandon — contract rows pending.
-        "jobs retry",
-        "jobs abandon",
-        "batch-sets list",
-        "batch-sets get",
-        // J-011: admin rate-limits — contract rows pending.
-        "admin rate-limits show",
-        "admin rate-limits set",
-        // J-021: model card detail — contract row pending.
-        "models show",
-        // EV-013 Evals 2.0 (datasets / eval-defs / eval-runs) — contract
-        // rows land with the EV-016 unification pass.
-        "datasets list",
-        "datasets get",
-        "datasets describe",
-        "datasets delete",
-        "datasets upload",
-        "eval-defs create",
-        "eval-defs list",
-        "eval-defs get",
-        "eval-defs delete",
-        "eval-defs run",
-        "eval-defs publish",
-        "eval-defs publications",
-        "eval-defs unpublish",
-        "eval-defs runs list",
-        "eval-defs runs get",
-        "eval-defs runs diagnose",
-        // EV-011/EV-012: voice diff / diff-cost / diff-proposal.
-        "voices diff2 diff",
-        "voices diff2 diff-cost",
-        "voices diff2 diff-proposal",
     ];
 
     fn walk_leaves(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
@@ -10064,6 +9979,75 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
              or, if genuinely local/operator-only, add to TIER_SKIP_LIST in src/main.rs):\n  {}",
             missing.join("\n  ")
         );
+    }
+
+    #[test]
+    fn tier_skip_list_has_no_stale_entries() {
+        use clap::CommandFactory;
+
+        let root = Cli::command();
+        let mut leaves: Vec<String> = Vec::new();
+        walk_leaves(&root, "", &mut leaves);
+        let leaf_set: std::collections::HashSet<&str> =
+            leaves.iter().map(|s| s.as_str()).collect();
+        let known: std::collections::HashSet<&str> =
+            COMMAND_TIERS.iter().map(|(cmd, _, _)| *cmd).collect();
+
+        let mut stale = Vec::new();
+        for &entry in TIER_SKIP_LIST {
+            if !leaf_set.contains(entry) {
+                stale.push(format!("{entry:?} (not a leaf command in the CLI)"));
+            } else if known.contains(entry) {
+                stale.push(format!("{entry:?} (already covered by COMMAND_TIERS)"));
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "TIER_SKIP_LIST contains stale entries:\n  {}",
+            stale.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn local_quickstart_commands_parse_with_real_cli() {
+        fn split_shell_words(line: &str) -> Vec<String> {
+            let mut words = Vec::new();
+            let mut current = String::new();
+            let mut in_quotes = false;
+            for ch in line.chars() {
+                match ch {
+                    '"' => in_quotes = !in_quotes,
+                    c if c.is_whitespace() && !in_quotes => {
+                        if !current.is_empty() {
+                            words.push(std::mem::take(&mut current));
+                        }
+                    }
+                    c => current.push(c),
+                }
+            }
+            if !current.is_empty() {
+                words.push(current);
+            }
+            words
+        }
+
+        let qs = local::local_quickstart_steps("text-embedding-3-small");
+        for cmd_line in [
+            qs.start,
+            qs.create_corpus.as_str(),
+            qs.ingest,
+            qs.search,
+            qs.switch_to_cloud,
+        ] {
+            let argv = split_shell_words(cmd_line);
+            assert_eq!(argv.first().map(|s| s.as_str()), Some("enscrive"));
+            let parsed = command_for_test().try_get_matches_from(&argv);
+            assert!(
+                parsed.is_ok(),
+                "quickstart command failed to parse with real CLI: `{cmd_line}` -> {:?}",
+                parsed.err()
+            );
+        }
     }
 
     #[test]

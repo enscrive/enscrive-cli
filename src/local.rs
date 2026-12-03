@@ -1283,6 +1283,8 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
     }
     save_profiles(&profiles)?;
 
+    let quickstart = local_quickstart_steps(quickstart_embedding_model(&local.providers));
+
     Ok(json!({
         "profile": profile_name,
         "mode": "self_managed",
@@ -1304,7 +1306,8 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
             "username": local.keycloak.developer_username,
             "password": local.keycloak.developer_password,
         },
-        "note": "local stack bootstrap is configured; run `enscrive start` to launch infra, seed the local tenant, and capture the first API key",
+        "next_steps": quickstart.to_json(),
+        "note": "Local profile configured. Run `enscrive start` to launch your local stack, then follow next_steps.",
         "default_profile": profiles.default_profile,
     }))
 }
@@ -1569,6 +1572,8 @@ pub async fn start(opts: StartOptions) -> Result<Value, String> {
         .insert(profile_name.clone(), profile.clone());
     save_profiles(&profiles)?;
 
+    let quickstart = local_quickstart_steps(quickstart_embedding_model(&local.providers));
+
     Ok(json!({
         "profile": profile_name,
         "mode": profile.mode,
@@ -1587,13 +1592,15 @@ pub async fn start(opts: StartOptions) -> Result<Value, String> {
             "enscrive-developer": started_developer,
             "enscrive-docs": started_docs,
         },
+        "provider_configured": provider_configured_json(&local.providers),
         "login": {
             "portal": profile.endpoint,
             "username": local.keycloak.developer_username,
             "password": local.keycloak.developer_password,
         },
         "bootstrap": bootstrap,
-        "note": "local stack is running; the default tenant, environment, and API key have been bootstrapped for this local profile"
+        "next_steps": quickstart.to_json(),
+        "note": "Local stack is running and your local API key is configured. Ready to ingest and search."
     }))
 }
 
@@ -1658,6 +1665,7 @@ pub async fn status(opts: StatusOptions) -> Result<Value, String> {
                 "enscrive-embed": service_status("enscrive-embed", Path::new(&local.log_dir)),
                 "enscrive-observe": service_status("enscrive-observe", Path::new(&local.log_dir)),
                 "enscrive-developer": service_status("enscrive-developer", Path::new(&local.log_dir)),
+                "enscrive-docs": service_status("enscrive-docs", Path::new(&local.log_dir)),
             },
             "login": {
                 "portal": format!("http://127.0.0.1:{}", local.ports.developer),
@@ -2335,6 +2343,224 @@ fn provider_configured_json(providers: &LocalProviders) -> Value {
             "anthropic": providers.llm_inference.anthropic,
         }
     })
+}
+
+/// Copy-pasteable 60-second quickstart commands for a local self-managed stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalQuickstart {
+    pub start: &'static str,
+    pub create_corpus: String,
+    pub ingest: &'static str,
+    pub search: &'static str,
+    pub switch_to_cloud: &'static str,
+}
+
+impl LocalQuickstart {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "start": self.start,
+            "create_corpus": self.create_corpus,
+            "ingest": self.ingest,
+            "search": self.search,
+            "switch_to_cloud": self.switch_to_cloud,
+        })
+    }
+}
+
+/// Pick a starter embedding model that matches the developer's configured
+/// local embedding provider so copy-pasted quickstart commands work immediately.
+fn quickstart_embedding_model(providers: &LocalProviders) -> &'static str {
+    if providers.embedding.openai {
+        "text-embedding-3-small"
+    } else if providers.embedding.voyage {
+        "voyage-3"
+    } else if providers.embedding.nebius {
+        "BAAI/bge-en-icl"
+    } else {
+        "text-embedding-3-small"
+    }
+}
+
+fn quickstart_embedding_model_from_value(data: &Value) -> &'static str {
+    let emb = data
+        .get("provider_configured")
+        .and_then(|v| v.get("embedding"));
+    if emb
+        .and_then(|e| e.get("openai"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        "text-embedding-3-small"
+    } else if emb
+        .and_then(|e| e.get("voyage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        "voyage-3"
+    } else if emb
+        .and_then(|e| e.get("nebius"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        "BAAI/bge-en-icl"
+    } else {
+        "text-embedding-3-small"
+    }
+}
+
+/// Build the canonical 3-step local-developer quickstart (local ingest -> local
+/// search -> 1-line switch to managed `api.enscrive.io`).
+pub fn local_quickstart_steps(embedding_model: &str) -> LocalQuickstart {
+    LocalQuickstart {
+        start: "enscrive start",
+        create_corpus: format!(
+            "enscrive corpus ensure --name notes --embedding-model {embedding_model}"
+        ),
+        ingest: "enscrive ingest documents --corpus-id notes --document-id hello --content \"Enscrive gives agents persistent semantic memory.\" --mode replace",
+        search: "enscrive search --corpus notes --query \"persistent semantic memory\"",
+        switch_to_cloud: "enscrive init --mode managed --endpoint https://api.enscrive.io --api-key <YOUR_API_KEY> --set-default",
+    }
+}
+
+/// Human-readable summary printed after `enscrive init --mode self-managed`
+/// succeeds (Human output mode only; `--output json` stays pure JSON).
+pub fn format_local_init_summary(data: &Value) -> Option<String> {
+    if data.get("mode").and_then(|v| v.as_str()) != Some("self_managed") {
+        return None;
+    }
+    let profile = data
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("local");
+    let endpoint = data
+        .get("endpoint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("http://127.0.0.1:3000");
+    let docs = data
+        .get("docs_endpoint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let qs = local_quickstart_steps(quickstart_embedding_model_from_value(data));
+
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(&format!("✓ Local profile '{profile}' configured.\n\n"));
+    out.push_str(&format!("  Endpoint: {endpoint}\n"));
+    if !docs.is_empty() {
+        out.push_str(&format!("  Docs:     {docs}\n"));
+    }
+    out.push_str("\nNext steps:\n");
+    out.push_str("  1. Start your local stack:\n");
+    out.push_str(&format!("     {}\n", qs.start));
+    out.push_str("  2. Ingest locally:\n");
+    out.push_str(&format!("     {}\n", qs.create_corpus));
+    out.push_str(&format!("     {}\n", qs.ingest));
+    out.push_str("  3. Search locally:\n");
+    out.push_str(&format!("     {}\n", qs.search));
+    out.push_str("\nReady for cloud? Switch to api.enscrive.io in 1 line:\n");
+    out.push_str(&format!("  {}\n", qs.switch_to_cloud));
+    Some(out)
+}
+
+/// Human-readable ready banner + portal login + 3-step copy-pasteable
+/// quickstart printed after `enscrive start` succeeds (Human output mode only).
+pub fn format_local_start_summary(data: &Value) -> Option<String> {
+    let login = data.get("login")?;
+    let portal = login.get("portal").and_then(|v| v.as_str()).unwrap_or("");
+    let username = login.get("username").and_then(|v| v.as_str()).unwrap_or("");
+    let password = login.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if portal.is_empty() || username.is_empty() || password.is_empty() {
+        return None;
+    }
+    let qs = local_quickstart_steps(quickstart_embedding_model_from_value(data));
+
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str("✓ Local stack ready.\n\n");
+    out.push_str(&format!("Login at {portal}/auth/login\n"));
+    out.push_str(&format!("    username: {username}\n"));
+    out.push_str(&format!("    password: {password}\n\n"));
+    out.push_str("Override the password by setting ENSCRIVE_LOCAL_DEVELOPER_PASSWORD\n");
+    out.push_str("before running `enscrive init`, or by editing the local profile in\n");
+    out.push_str("~/.config/enscrive/profiles.toml and re-running `enscrive start`.\n\n");
+    out.push_str("Next steps (60-second quickstart):\n");
+    out.push_str("  1. Ingest locally:\n");
+    out.push_str(&format!("     {}\n", qs.create_corpus));
+    out.push_str(&format!("     {}\n", qs.ingest));
+    out.push_str("  2. Search locally:\n");
+    out.push_str(&format!("     {}\n", qs.search));
+    out.push_str("  3. Ready for cloud? Switch to api.enscrive.io in 1 line:\n");
+    out.push_str(&format!("     {}\n", qs.switch_to_cloud));
+    Some(out)
+}
+
+/// Human-readable header printed at the top of `enscrive status` (Human mode only).
+pub fn format_status_header(
+    data: &Value,
+    plan: &str,
+    license_summary: &str,
+    project: Option<&Value>,
+) -> String {
+    let profile = data.get("profile").and_then(|v| v.as_str()).unwrap_or("");
+    let mode = data.get("mode").and_then(|v| v.as_str()).unwrap_or("local");
+    let endpoint = data.get("endpoint").and_then(|v| v.as_str()).unwrap_or("");
+
+    let mut lines = Vec::new();
+    if !profile.is_empty() || !endpoint.is_empty() {
+        lines.push(format!(
+            "Profile: {profile}  Endpoint: {endpoint}"
+        ));
+    }
+    lines.push(format!("Plan: {plan}  License: {license_summary}"));
+    lines.push(format!("Mode: {mode}"));
+
+    if let Some(local) = data.get("local").filter(|v| v.is_object())
+        && let Some(services) = local.get("services").and_then(|v| v.as_object())
+    {
+        let total = services.len();
+        let running = services
+            .values()
+            .filter(|svc| svc.get("running").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+        let api_key_ready = data
+            .get("api_key_configured")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let stack_line = if total > 0 && running == total {
+            if api_key_ready {
+                format!("Stack: running ({running}/{total} services, API key ready)")
+            } else {
+                format!(
+                    "Stack: running ({running}/{total} services, API key missing — run `enscrive bootstrap`)"
+                )
+            }
+        } else if running == 0 {
+            format!("Stack: stopped (0/{total} services) — run `enscrive start` to launch")
+        } else {
+            format!(
+                "Stack: degraded ({running}/{total} services running) — run `enscrive start` or `enscrive health`"
+            )
+        };
+        lines.push(stack_line);
+    }
+
+    if let Some(project) = project {
+        match project.get("error").and_then(|v| v.as_str()) {
+            Some(error) => lines.push(format!("Project: unreadable — {error}")),
+            None => {
+                let get = |key: &str| project.get(key).and_then(|v| v.as_str()).unwrap_or("");
+                lines.push(format!(
+                    "Project: {}  Tenant: {} ({})",
+                    get("name"),
+                    get("tenant_name"),
+                    get("tenant_id")
+                ));
+                lines.push(format!("Portal: {}", get("endpoint")));
+            }
+        }
+    }
+
+    lines.join("\n")
 }
 
 fn ensure_local_embedding_provider(local: &LocalProfile) -> Result<(), String> {
@@ -6249,6 +6475,121 @@ mod tests {
         assert!(!is_transient_local_postgres_error(
             "check postgres database 'enscrive_keycloak' failed: password authentication failed for user \"enscrive\""
         ));
+    }
+
+    #[test]
+    fn local_quickstart_selects_provider_model_and_has_three_clean_steps() {
+        let openai_data = json!({
+            "profile": "local",
+            "mode": "self_managed",
+            "endpoint": "http://127.0.0.1:3000",
+            "docs_endpoint": "http://127.0.0.1:4100/docs",
+            "provider_configured": { "embedding": { "openai": true, "voyage": false, "nebius": false } },
+            "login": {
+                "portal": "http://127.0.0.1:3000",
+                "username": "developer",
+                "password": "developer"
+            }
+        });
+        let init_summary = format_local_init_summary(&openai_data).expect("init summary");
+        let start_summary = format_local_start_summary(&openai_data).expect("start summary");
+
+        for summary in [&init_summary, &start_summary] {
+            assert!(summary.contains("enscrive corpus ensure --name notes --embedding-model text-embedding-3-small"));
+            assert!(summary.contains("enscrive ingest documents --corpus-id notes --document-id hello"));
+            assert!(summary.contains("--mode replace"));
+            assert!(summary.contains("enscrive search --corpus notes --query"));
+            assert!(summary.contains(
+                "enscrive init --mode managed --endpoint https://api.enscrive.io --api-key <YOUR_API_KEY> --set-default"
+            ));
+            for jargon in ["ENS-", "Wave ", "Unit ", "Pillar ", "seed the local tenant"] {
+                assert!(
+                    !summary.contains(jargon),
+                    "developer-facing summary must not contain internal jargon '{jargon}':\n{summary}"
+                );
+            }
+        }
+        assert!(init_summary.contains("enscrive start"));
+        assert!(start_summary.contains("Login at http://127.0.0.1:3000/auth/login"));
+
+        let voyage_data = json!({
+            "mode": "self_managed",
+            "provider_configured": { "embedding": { "openai": false, "voyage": true, "nebius": false } }
+        });
+        assert!(
+            format_local_init_summary(&voyage_data)
+                .unwrap()
+                .contains("--embedding-model voyage-3")
+        );
+
+        let nebius_data = json!({
+            "mode": "self_managed",
+            "provider_configured": { "embedding": { "openai": false, "voyage": false, "nebius": true } }
+        });
+        assert!(
+            format_local_init_summary(&nebius_data)
+                .unwrap()
+                .contains("--embedding-model BAAI/bge-en-icl")
+        );
+
+        // Managed profiles do not get the self-managed init summary.
+        let managed = json!({ "mode": "managed", "profile": "prod" });
+        assert!(format_local_init_summary(&managed).is_none());
+    }
+
+    #[test]
+    fn status_header_summarizes_running_stopped_and_degraded_local_stack() {
+        let stopped = json!({
+            "profile": "local",
+            "mode": "self_managed",
+            "endpoint": "http://127.0.0.1:3000",
+            "api_key_configured": false,
+            "local": {
+                "services": {
+                    "enscrive-embed": { "running": false },
+                    "enscrive-observe": { "running": false },
+                    "enscrive-developer": { "running": false },
+                    "enscrive-docs": { "running": false }
+                }
+            }
+        });
+        let h_stopped = format_status_header(&stopped, "free", "absent", None);
+        assert!(h_stopped.contains("Profile: local  Endpoint: http://127.0.0.1:3000"));
+        assert!(h_stopped.contains("Stack: stopped (0/4 services) — run `enscrive start` to launch"));
+
+        let running = json!({
+            "profile": "local",
+            "mode": "self_managed",
+            "endpoint": "http://127.0.0.1:3000",
+            "api_key_configured": true,
+            "local": {
+                "services": {
+                    "enscrive-embed": { "running": true },
+                    "enscrive-observe": { "running": true },
+                    "enscrive-developer": { "running": true },
+                    "enscrive-docs": { "running": true }
+                }
+            }
+        });
+        let h_running = format_status_header(&running, "free", "absent", None);
+        assert!(h_running.contains("Stack: running (4/4 services, API key ready)"));
+
+        let degraded = json!({
+            "profile": "local",
+            "mode": "self_managed",
+            "endpoint": "http://127.0.0.1:3000",
+            "api_key_configured": true,
+            "local": {
+                "services": {
+                    "enscrive-embed": { "running": true },
+                    "enscrive-observe": { "running": false },
+                    "enscrive-developer": { "running": true },
+                    "enscrive-docs": { "running": false }
+                }
+            }
+        });
+        let h_degraded = format_status_header(&degraded, "free", "absent", None);
+        assert!(h_degraded.contains("Stack: degraded (2/4 services running)"));
     }
 }
 
