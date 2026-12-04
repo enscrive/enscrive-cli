@@ -85,6 +85,8 @@ fn json_commands() -> Vec<Vec<&'static str>> {
             "d-1",
         ],
         vec!["wallet", "balance"],
+        vec!["wallet", "playback"],
+        vec!["wallet", "verify"],
         vec!["jobs", "list"],
         vec!["jobs", "get", "--id", "j-1"],
         vec!["voices", "list"],
