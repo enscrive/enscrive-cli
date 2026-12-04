@@ -450,21 +450,21 @@ pub fn verify_playback(
                                    declared: Option<i128>,
                                    totals_ok: &mut bool,
                                    issues: &mut Vec<VerificationIssue>| {
-                    if let Some(decl) = declared {
-                        if computed != decl {
-                            *totals_ok = false;
-                            let delta = decl.saturating_sub(computed);
-                            issues.push(VerificationIssue {
-                                code,
-                                message: format!(
-                                    "{name} mismatch: replayed {computed} pico != declared {decl} pico"
-                                ),
-                                transaction_id: None,
-                                expected_pico: Some(computed.to_string()),
-                                observed_pico: Some(decl.to_string()),
-                                drift_pico: Some(delta.to_string()),
-                            });
-                        }
+                    if let Some(decl) = declared
+                        && computed != decl
+                    {
+                        *totals_ok = false;
+                        let delta = decl.saturating_sub(computed);
+                        issues.push(VerificationIssue {
+                            code,
+                            message: format!(
+                                "{name} mismatch: replayed {computed} pico != declared {decl} pico"
+                            ),
+                            transaction_id: None,
+                            expected_pico: Some(computed.to_string()),
+                            observed_pico: Some(decl.to_string()),
+                            drift_pico: Some(delta.to_string()),
+                        });
                     }
                 };
 
