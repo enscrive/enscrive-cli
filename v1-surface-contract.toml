@@ -930,6 +930,15 @@ note = "Debit ledger history (debit_request/debit_disk_rent); paginates via next
 deployment_tier = "any-mode"
 required_plan = "free"
 
+[[endpoint]]
+method = "GET"
+path = "/v1/wallet/playback"
+cli_command = "wallet playback"
+status = "implemented"
+note = "Customer-redacted deterministic ledger playback proof (enscrive_ledger_playback_v1)"
+deployment_tier = "any-mode"
+required_plan = "free"
+
 # ── Admin: Export ───────────────────────────────────────
 
 [[endpoint]]

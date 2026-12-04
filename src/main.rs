@@ -20,6 +20,7 @@ mod segmentation;
 #[cfg(test)]
 mod test_support;
 mod version;
+mod wallet_verify;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -2147,6 +2148,34 @@ enum WalletSubcommand {
 
     /// List debit transaction history (GET /v1/wallet/debits)
     Debits(WalletDebitsArgs),
+
+    /// Download the redacted ledger playback proof (GET /v1/wallet/playback)
+    Playback(WalletPlaybackArgs),
+
+    /// Verify wallet ledger balance chain and exact picodollar conservation
+    Verify(WalletVerifyArgs),
+}
+
+#[derive(Args)]
+struct WalletPlaybackArgs {
+    /// Omit per-transaction and per-event detail arrays while keeping exact totals and verdicts
+    #[arg(long)]
+    summary_only: bool,
+
+    /// Write the playback JSON proof to a file instead of printing it to stdout
+    #[arg(long, value_name = "FILE")]
+    out: Option<std::path::PathBuf>,
+}
+
+#[derive(Args)]
+struct WalletVerifyArgs {
+    /// Verify an offline playback proof JSON file without contacting the API
+    #[arg(long, value_name = "PLAYBACK_JSON")]
+    file: Option<std::path::PathBuf>,
+
+    /// Emit machine-readable JSON output on stdout
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -4388,6 +4417,9 @@ fn cmd_key_for_command(cmd: &Commands) -> Option<&'static str> {
         Commands::Wallet { sub } => match sub {
             WalletSubcommand::Balance => "wallet balance",
             WalletSubcommand::Debits(_) => "wallet debits",
+            WalletSubcommand::Playback(_) => "wallet playback",
+            // Client-side verifier (works offline with --file or online via playback + ratecard).
+            WalletSubcommand::Verify(_) => return None,
         },
         Commands::Jobs { sub } => match sub {
             JobsSubcommand::List(_) => "jobs list",
@@ -4598,6 +4630,10 @@ async fn main() {
         // profile mode is consulted directly inside the handler so we can
         // emit FAIL_UNSUPPORTED when it's called against a managed profile.
         Commands::License { .. } => None,
+        // Offline ledger proof verification requires no endpoint or API key.
+        Commands::Wallet {
+            sub: WalletSubcommand::Verify(args),
+        } if args.file.is_some() => None,
         _ => match local::resolve_api_context(
             cli.profile.as_deref(),
             cli.endpoint.clone(),
@@ -6550,25 +6586,179 @@ async fn main() {
                 Err(e) => request_failure("usage", e).emit(fmt),
             }
         }
-        Commands::Wallet { sub } => {
-            let ctx = api_context.clone().unwrap();
-            let client = make_client(ctx.endpoint, require_api_key(ctx.api_key, fmt));
-            match sub {
-                WalletSubcommand::Balance => {
-                    match client.get_json("/v1/wallet/balance").await {
-                        Ok(data) => CliResponse::success("wallet balance", data).emit(fmt),
-                        Err(e) => request_failure("wallet balance", e).emit(fmt),
-                    }
+        Commands::Wallet { sub } => match sub {
+            WalletSubcommand::Balance => {
+                let ctx = api_context.clone().unwrap();
+                let client = make_client(ctx.endpoint, require_api_key(ctx.api_key, fmt));
+                match client.get_json("/v1/wallet/balance").await {
+                    Ok(data) => CliResponse::success("wallet balance", data).emit(fmt),
+                    Err(e) => request_failure("wallet balance", e).emit(fmt),
                 }
-                WalletSubcommand::Debits(args) => {
-                    let query = build_wallet_debits_query(args);
-                    match client.get_json_with_query("/v1/wallet/debits", &query).await {
-                        Ok(data) => CliResponse::success("wallet debits", data).emit(fmt),
-                        Err(e) => request_failure("wallet debits", e).emit(fmt),
+            }
+            WalletSubcommand::Debits(args) => {
+                let ctx = api_context.clone().unwrap();
+                let client = make_client(ctx.endpoint, require_api_key(ctx.api_key, fmt));
+                let query = build_wallet_debits_query(args);
+                match client.get_json_with_query("/v1/wallet/debits", &query).await {
+                    Ok(data) => CliResponse::success("wallet debits", data).emit(fmt),
+                    Err(e) => request_failure("wallet debits", e).emit(fmt),
+                }
+            }
+            WalletSubcommand::Playback(args) => {
+                let ctx = api_context.clone().unwrap();
+                let client = make_client(ctx.endpoint, require_api_key(ctx.api_key, fmt));
+                let mut query: Vec<(&str, String)> = Vec::new();
+                if args.summary_only {
+                    query.push(("summary_only", "true".to_string()));
+                }
+                match client
+                    .get_json_with_query("/v1/wallet/playback", &query)
+                    .await
+                {
+                    Ok(data) => {
+                        if let Some(ref out_path) = args.out {
+                            let serialized = match serde_json::to_string_pretty(&data) {
+                                Ok(s) => format!("{s}\n"),
+                                Err(e) => CliResponse::fail(
+                                    "wallet playback",
+                                    format!("failed to serialize playback report: {e}"),
+                                    FailureClass::Bug,
+                                    EXIT_FAILURE,
+                                )
+                                .emit(fmt),
+                            };
+                            if let Err(e) = fs::write(out_path, serialized) {
+                                CliResponse::fail(
+                                    "wallet playback",
+                                    format!("failed to write {}: {e}", out_path.display()),
+                                    FailureClass::Config,
+                                    EXIT_FAILURE,
+                                )
+                                .emit(fmt);
+                            }
+                            let summary = json!({
+                                "written_to": out_path.display().to_string(),
+                                "tenant_id": data.get("tenant_id").cloned().unwrap_or(Value::Null),
+                                "transaction_count": data.get("transaction_count").cloned().unwrap_or(Value::Null),
+                                "clean": data.get("clean").cloned().unwrap_or(Value::Null),
+                                "summary_only": data.get("summary_only").cloned().unwrap_or(Value::Null),
+                            });
+                            CliResponse::success("wallet playback", summary).emit(fmt);
+                        }
+                        CliResponse::success("wallet playback", data).emit(fmt);
+                    }
+                    Err(e) => request_failure("wallet playback", e).emit(fmt),
+                }
+            }
+            WalletSubcommand::Verify(args) => {
+                let effective_fmt = if args.json { OutputFormat::Json } else { fmt };
+                let (report_value, active_rate_card_version, source_label) =
+                    if let Some(ref file_path) = args.file {
+                        let raw = match fs::read_to_string(file_path) {
+                            Ok(s) => s,
+                            Err(e) => CliResponse::fail(
+                                "wallet verify",
+                                format!("failed to read {}: {e}", file_path.display()),
+                                FailureClass::Config,
+                                EXIT_FAILURE,
+                            )
+                            .emit(effective_fmt),
+                        };
+                        let val: Value = match serde_json::from_str(&raw) {
+                            Ok(v) => v,
+                            Err(e) => CliResponse::fail(
+                                "wallet verify",
+                                format!("invalid JSON in {}: {e}", file_path.display()),
+                                FailureClass::Config,
+                                EXIT_FAILURE,
+                            )
+                            .emit(effective_fmt),
+                        };
+                        (val, None, format!("file:{}", file_path.display()))
+                    } else {
+                        let ctx = api_context.clone().unwrap();
+                        let client =
+                            make_client(ctx.endpoint.clone(), require_api_key(ctx.api_key, effective_fmt));
+                        let playback_val = match client.get_json("/v1/wallet/playback").await {
+                            Ok(v) => v,
+                            Err(e) => request_failure("wallet verify", e).emit(effective_fmt),
+                        };
+                        let ratecard_version = match client.get_json("/v1/ratecard").await {
+                            Ok(rc) => rc
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            Err(e) => request_failure("wallet verify", e).emit(effective_fmt),
+                        };
+                        (
+                            playback_val,
+                            ratecard_version,
+                            format!("live:{}", ctx.endpoint),
+                        )
+                    };
+
+                // Accept either a raw CustomerPlaybackReport or a CliResponse envelope wrapping it in `data`.
+                let unwrapped = if report_value.get("schema_version").is_some() {
+                    report_value
+                } else if let Some(inner) = report_value.get("data").filter(|d| d.get("schema_version").is_some()) {
+                    inner.clone()
+                } else {
+                    report_value
+                };
+
+                let report: wallet_verify::CustomerPlaybackReport =
+                    match serde_json::from_value(unwrapped) {
+                        Ok(r) => r,
+                        Err(e) => CliResponse::fail(
+                            "wallet verify",
+                            format!("failed to parse CustomerPlaybackReport: {e}"),
+                            FailureClass::ApiError,
+                            EXIT_FAILURE,
+                        )
+                        .emit(effective_fmt),
+                    };
+
+                let verification = wallet_verify::verify_playback(
+                    &report,
+                    active_rate_card_version.as_deref(),
+                    source_label,
+                );
+                let data = serde_json::to_value(&verification).expect("serialize verification");
+
+                match effective_fmt {
+                    OutputFormat::Json => {
+                        if verification.verified {
+                            CliResponse::success("wallet verify", data).emit(OutputFormat::Json);
+                        } else {
+                            let summary = verification
+                                .issues
+                                .first()
+                                .map(|i| i.message.clone())
+                                .unwrap_or_else(|| "ledger verification failed".to_string());
+                            CliResponse {
+                                ok: false,
+                                command: Some("wallet verify".to_string()),
+                                data: Some(data),
+                                error: Some(summary),
+                                failure_class: Some(FailureClass::FalseClaim),
+                                exit_code: wallet_verify::EXIT_LEDGER_DRIFT,
+                            }
+                            .emit(OutputFormat::Json);
+                        }
+                    }
+                    OutputFormat::Human => {
+                        let rendered = wallet_verify::format_human_report(&verification);
+                        if verification.verified {
+                            println!("{rendered}");
+                            std::process::exit(output::EXIT_SUCCESS);
+                        } else {
+                            eprintln!("{rendered}");
+                            std::process::exit(wallet_verify::EXIT_LEDGER_DRIFT);
+                        }
                     }
                 }
             }
-        }
+        },
         Commands::Jobs { sub } => {
             let ctx = api_context.clone().unwrap();
             let client = make_client(ctx.endpoint, require_api_key(ctx.api_key, fmt));
@@ -9925,6 +10115,8 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
         "license deactivate",
         // Composite of `corpus list` + `corpus create` (both any-mode / free).
         "corpus ensure",
+        // Client-side zero-trust ledger verifier (offline --file or live playback + ratecard).
+        "wallet verify",
     ];
 
     fn walk_leaves(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
