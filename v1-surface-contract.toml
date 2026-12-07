@@ -1390,3 +1390,155 @@ status = "implemented"
 note = "ENS-783 PR-5 — retrieval + managed reasoning against the agent's bound corpus; thin passthrough, no local scoring"
 deployment_tier = "any-mode"
 required_plan = "free"
+
+# ── EnscriveQL ──────────────────────────────────────────
+
+[[endpoint]]
+method = "POST"
+path = "/v1/enscriveql"
+cli_command = "ql"
+status = "implemented"
+note = "Read-only EnscriveQL v1.0 execution (Gear 1 default, opt-in Gear 2 INFER with Idempotency-Key)"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/enscriveql/explain"
+cli_command = "ql"
+status = "implemented"
+note = "Zero-cost (0 pico) EnscriveQL v1.0 execution plan and picodollar cost preview"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+# ── Environments, Promotions & GDPR Semantic Twins ──────
+
+[[endpoint]]
+method = "GET"
+path = "/v1/environments"
+cli_command = "env list"
+status = "implemented"
+note = "List dev, test, stage, prod, and custom environments with protection and manifest SHA"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/environments"
+cli_command = "env create"
+status = "implemented"
+note = "Create a custom environment with optional protection and approval gate"
+deployment_tier = "any-mode"
+required_plan = "enterprise"
+
+[[endpoint]]
+method = "GET"
+path = "/v1/environments/diff"
+cli_command = "env diff"
+status = "implemented"
+note = "Structural diff between two environments"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/environments/promote"
+cli_command = "env promote"
+status = "implemented"
+note = "Trigger Git-shaped internal CI promotion (or approve/reject pending Approval Gate)"
+deployment_tier = "any-mode"
+required_plan = "professional"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/environments/{env}/rollback"
+cli_command = "env rollback"
+status = "implemented"
+note = "Atomically roll back an environment to a prior immutable manifest snapshot"
+deployment_tier = "any-mode"
+required_plan = "professional"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/environments/clone-twin"
+cli_command = "env clone-twin"
+status = "implemented"
+note = "Downward-only GDPR Recital 26 Semantic Twin synthesis with signed SanitizationAttestation receipt"
+deployment_tier = "any-mode"
+required_plan = "professional"
+
+# ── Domain Packs ────────────────────────────────────────
+
+[[endpoint]]
+method = "GET"
+path = "/v1/packs"
+cli_command = "pack list"
+status = "implemented"
+note = "List live domain-pack records (enscrive_base, tenant_override, tenant_custom)"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "GET"
+path = "/v1/packs/{id}/export"
+cli_command = "pack export"
+status = "implemented"
+note = "Export a portable Domain Pack JSON bundle (schemas, relations, hooks, workflows)"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/packs/import"
+cli_command = "pack import"
+status = "implemented"
+note = "Import a portable Domain Pack JSON bundle into the target environment"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+# ── Executable Workflows & Approval Gates ───────────────
+
+[[endpoint]]
+method = "GET"
+path = "/v1/workflows"
+cli_command = "workflow list"
+status = "implemented"
+note = "List base, overridden, and custom workflow definitions"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/workflows/{id}/run"
+cli_command = "workflow run"
+status = "implemented"
+note = "Execute a workflow DAG with optional JSON payload and inspect Approval Gate status"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "GET"
+path = "/v1/workflow-runs"
+cli_command = "workflow runs"
+status = "implemented"
+note = "List recent workflow runs and step traces"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/workflow-runs/{id}/approve"
+cli_command = "workflow approve"
+status = "implemented"
+note = "Approve a paused workflow Approval Gate and resume execution"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/workflow-runs/{id}/reject"
+cli_command = "workflow reject"
+status = "implemented"
+note = "Reject a paused workflow Approval Gate"
+deployment_tier = "any-mode"
+required_plan = "free"

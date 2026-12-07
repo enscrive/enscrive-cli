@@ -462,7 +462,11 @@ impl EnscriveClient {
     }
 
     fn with_auth_headers(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let request = request.header("X-API-Key", &self.api_key);
+        let request = if self.api_key.is_empty() {
+            request
+        } else {
+            request.header("X-API-Key", &self.api_key)
+        };
         if let Some(provider_key) = &self.embedding_provider_key {
             return request.header("X-Embedding-Provider-Key", provider_key);
         }
@@ -478,28 +482,36 @@ impl EnscriveClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<Value, ApiError> {
+        self.get_json_with_query_and_headers(path, query, &[]).await
+    }
+
+    pub async fn get_json_with_query_and_headers(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        extra_headers: &[(&str, String)],
+    ) -> Result<Value, ApiError> {
         let url = format!(
             "{}/{}",
             self.base_url.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
 
-        let response = self
+        let mut request = self
             .with_auth_headers(self.http.request(Method::GET, &url))
-            .query(query)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?;
+            .query(query);
+        for (name, value) in extra_headers {
+            request = request.header(*name, value);
+        }
+
+        let response = request.send().await.map_err(map_reqwest_err)?;
 
         if response.status().is_redirection() {
             return Err(self.redirect_error(&response));
         }
 
         let status = response.status().as_u16();
-        let body_text = response
-            .text()
-            .await
-            .map_err(map_reqwest_err)?;
+        let body_text = response.text().await.map_err(map_reqwest_err)?;
 
         interpret_response(status, &body_text)
     }
@@ -790,11 +802,12 @@ impl EnscriveClient {
         interpret_response(status, &body_text)
     }
 
-    async fn send_json(
+    pub async fn send_json_with_headers(
         &self,
         method: Method,
         path: &str,
         body: Option<Value>,
+        extra_headers: &[(&str, String)],
     ) -> Result<Value, ApiError> {
         let url = format!(
             "{}/{}",
@@ -803,6 +816,9 @@ impl EnscriveClient {
         );
 
         let mut request = self.with_auth_headers(self.http.request(method, &url));
+        for (name, value) in extra_headers {
+            request = request.header(*name, value);
+        }
 
         if let Some(body) = body {
             request = request.json(&body);
@@ -818,6 +834,15 @@ impl EnscriveClient {
         let body_text = response.text().await.map_err(map_reqwest_err)?;
 
         interpret_response(status, &body_text)
+    }
+
+    async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, ApiError> {
+        self.send_json_with_headers(method, path, body, &[]).await
     }
 }
 

@@ -19,6 +19,7 @@ mod revisions;
 mod segmentation;
 #[cfg(test)]
 mod test_support;
+mod unified_cli;
 mod version;
 mod wallet_verify;
 
@@ -69,6 +70,10 @@ struct Cli {
     /// Base URL of enscrive-developer (or set ENSCRIVE_BASE_URL)
     #[arg(long = "endpoint", env = "ENSCRIVE_BASE_URL", global = true)]
     endpoint: Option<String>,
+
+    /// Base URL of the Enscrive API (alias for --endpoint; or set ENSCRIVE_API_URL)
+    #[arg(long = "api-url", env = "ENSCRIVE_API_URL", global = true)]
+    api_url: Option<String>,
 
     /// Named CLI profile from ~/.config/enscrive/profiles.toml
     #[arg(long = "profile", env = "ENSCRIVE_PROFILE", global = true)]
@@ -304,6 +309,18 @@ enum Commands {
         #[command(subcommand)]
         sub: LicenseSubcommand,
     },
+
+    /// Execute or explain read-only EnscriveQL queries (Gear 1 deterministic or opt-in Gear 2 INFER)
+    Ql(unified_cli::QlArgs),
+
+    /// Manage environments, diffs, internal CI promotions, rollbacks, and GDPR Semantic Twins
+    Env(unified_cli::EnvArgs),
+
+    /// List, export, and import portable Domain Pack bundles
+    Pack(unified_cli::PackArgs),
+
+    /// List, execute, inspect, and approve or reject executable workflows
+    Workflow(unified_cli::WorkflowArgs),
 }
 
 /// License subcommands.
@@ -4532,6 +4549,27 @@ fn cmd_key_for_command(cmd: &Commands) -> Option<&'static str> {
                 EvalRunsSubcommand::Diagnose(_) => return None,
             },
         },
+        Commands::Ql(_) => "ql",
+        Commands::Env(args) => match &args.sub {
+            unified_cli::EnvSubcommand::List => "env list",
+            unified_cli::EnvSubcommand::Create(_) => "env create",
+            unified_cli::EnvSubcommand::Diff(_) => "env diff",
+            unified_cli::EnvSubcommand::Promote(_) => "env promote",
+            unified_cli::EnvSubcommand::Rollback(_) => "env rollback",
+            unified_cli::EnvSubcommand::CloneTwin(_) => "env clone-twin",
+        },
+        Commands::Pack(args) => match &args.sub {
+            unified_cli::PackSubcommand::List => "pack list",
+            unified_cli::PackSubcommand::Export(_) => "pack export",
+            unified_cli::PackSubcommand::Import(_) => "pack import",
+        },
+        Commands::Workflow(args) => match &args.sub {
+            unified_cli::WorkflowSubcommand::List => "workflow list",
+            unified_cli::WorkflowSubcommand::Run(_) => "workflow run",
+            unified_cli::WorkflowSubcommand::Runs(_) => "workflow runs",
+            unified_cli::WorkflowSubcommand::Approve(_) => "workflow approve",
+            unified_cli::WorkflowSubcommand::Reject(_) => "workflow reject",
+        },
         // Local/operator/license commands: no tier gating.
         Commands::Init(_)
         | Commands::Start(_)
@@ -4634,9 +4672,12 @@ async fn main() {
         Commands::Wallet {
             sub: WalletSubcommand::Verify(args),
         } if args.file.is_some() => None,
+        // Unified commands support both cloud /v1/* and local --canvas (/api/canvas/*)
+        // and resolve their own target context.
+        Commands::Ql(_) | Commands::Env(_) | Commands::Pack(_) | Commands::Workflow(_) => None,
         _ => match local::resolve_api_context(
             cli.profile.as_deref(),
-            cli.endpoint.clone(),
+            cli.endpoint.clone().or_else(|| cli.api_url.clone()),
             cli.api_key.clone(),
         ) {
             Ok(ctx) => Some(ctx),
@@ -7106,6 +7147,50 @@ async fn main() {
             let ctx = api_context.clone().unwrap();
             let client = make_client(ctx.endpoint, require_api_key(ctx.api_key, fmt));
             evals2::run_eval_defs(&client, fmt, sub.clone()).await;
+        }
+        Commands::Ql(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            unified_cli::run_ql(&gctx, args).await;
+        }
+        Commands::Env(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            unified_cli::run_env(&gctx, args).await;
+        }
+        Commands::Pack(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            unified_cli::run_pack(&gctx, args).await;
+        }
+        Commands::Workflow(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            unified_cli::run_workflow(&gctx, args).await;
         }
         Commands::License { sub } => match sub {
             LicenseSubcommand::Activate(args) => {
