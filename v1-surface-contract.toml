@@ -1542,3 +1542,50 @@ status = "implemented"
 note = "Reject a paused workflow Approval Gate"
 deployment_tier = "any-mode"
 required_plan = "free"
+
+# ── Enscrive Migrations ─────────────────────────────────
+
+[[endpoint]]
+method = "GET"
+path = "/v1/migrations"
+cli_command = "migrate status"
+status = "implemented"
+note = "List applied/rolled-back migration ledger entries and current manifest_sha256 for an environment"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "GET"
+path = "/v1/migrations/diff"
+cli_command = "migrate diff"
+status = "implemented"
+note = "Export uncaptured workspace or Studio edits as a ready-to-commit .ems.toml or .ems.sql migration"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/migrations/plan"
+cli_command = "migrate plan"
+status = "implemented"
+note = "Dry-run pending migrations with base-model seal checks, secret/PII lint, and exact i128 picodollar estimate"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/migrations/apply"
+cli_command = "migrate up"
+status = "implemented"
+note = "Atomically and idempotently apply pending migrations to the target environment"
+deployment_tier = "any-mode"
+required_plan = "free"
+
+[[endpoint]]
+method = "POST"
+path = "/v1/migrations/rollback"
+cli_command = "migrate rollback"
+status = "implemented"
+note = "Atomically execute inverse down ops to roll back applied migrations to a target version"
+deployment_tier = "any-mode"
+required_plan = "free"

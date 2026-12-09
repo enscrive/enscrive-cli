@@ -1,5 +1,6 @@
 mod admin_ops;
 mod client;
+mod commands;
 mod evals2;
 #[cfg(target_os = "linux")]
 mod artifact_trust;
@@ -321,6 +322,9 @@ enum Commands {
 
     /// List, execute, inspect, and approve or reject executable workflows
     Workflow(unified_cli::WorkflowArgs),
+
+    /// Author, diff, plan, apply, and roll back Git-native Enscrive Migrations
+    Migrate(commands::migrate::MigrateArgs),
 }
 
 /// License subcommands.
@@ -4570,6 +4574,15 @@ fn cmd_key_for_command(cmd: &Commands) -> Option<&'static str> {
             unified_cli::WorkflowSubcommand::Approve(_) => "workflow approve",
             unified_cli::WorkflowSubcommand::Reject(_) => "workflow reject",
         },
+        Commands::Migrate(args) => match &args.sub {
+            commands::migrate::MigrateSubcommand::Init(_) => return None,
+            commands::migrate::MigrateSubcommand::New(_) => return None,
+            commands::migrate::MigrateSubcommand::Status(_) => "migrate status",
+            commands::migrate::MigrateSubcommand::Diff(_) => "migrate diff",
+            commands::migrate::MigrateSubcommand::Plan(_) => "migrate plan",
+            commands::migrate::MigrateSubcommand::Up(_) => "migrate up",
+            commands::migrate::MigrateSubcommand::Rollback(_) => "migrate rollback",
+        },
         // Local/operator/license commands: no tier gating.
         Commands::Init(_)
         | Commands::Start(_)
@@ -4674,7 +4687,11 @@ async fn main() {
         } if args.file.is_some() => None,
         // Unified commands support both cloud /v1/* and local --canvas (/api/canvas/*)
         // and resolve their own target context.
-        Commands::Ql(_) | Commands::Env(_) | Commands::Pack(_) | Commands::Workflow(_) => None,
+        Commands::Ql(_)
+        | Commands::Env(_)
+        | Commands::Pack(_)
+        | Commands::Workflow(_)
+        | Commands::Migrate(_) => None,
         _ => match local::resolve_api_context(
             cli.profile.as_deref(),
             cli.endpoint.clone().or_else(|| cli.api_url.clone()),
@@ -7191,6 +7208,17 @@ async fn main() {
                 output_format: fmt,
             };
             unified_cli::run_workflow(&gctx, args).await;
+        }
+        Commands::Migrate(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            commands::migrate::run_migrate(&gctx, args).await;
         }
         Commands::License { sub } => match sub {
             LicenseSubcommand::Activate(args) => {
@@ -10202,6 +10230,9 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
         "corpus ensure",
         // Client-side zero-trust ledger verifier (offline --file or live playback + ratecard).
         "wallet verify",
+        // Pure local migration file scaffolding commands (no /v1 endpoint).
+        "migrate init",
+        "migrate new",
     ];
 
     fn walk_leaves(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
