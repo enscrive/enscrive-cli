@@ -101,6 +101,9 @@ pub fn command_for_test() -> clap::Command {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Launch Unified Enscrive Studio (defaults to --slice developer; native GUI or headless WASM URL)
+    Studio(commands::studio::StudioArgs),
+
     /// Initialize a managed or self-managed Enscrive profile
     Init(InitArgs),
 
@@ -4606,7 +4609,8 @@ fn cmd_key_for_command(cmd: &Commands) -> Option<&'static str> {
         | Commands::Isolation(_)
         | Commands::NorthStar(_) => return None,
         // Local/operator/license commands: no tier gating.
-        Commands::Init(_)
+        Commands::Studio(_)
+        | Commands::Init(_)
         | Commands::Start(_)
         | Commands::Stop(_)
         | Commands::Status(_)
@@ -4686,7 +4690,8 @@ async fn main() {
         client::EnscriveClient::new(endpoint, api_key, cli.embedding_provider_key.clone())
     };
     let api_context = match &cli.command {
-        Commands::Init(_)
+        Commands::Studio(_)
+        | Commands::Init(_)
         | Commands::Start(_)
         | Commands::Stop(_)
         | Commands::Status(_) => None,
@@ -4763,6 +4768,12 @@ async fn main() {
     }
 
     match &cli.command {
+        Commands::Studio(args) => {
+            let code = commands::studio::run(args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Commands::Init(args) => {
             let mode = match args.mode {
                 Some(mode) => mode,
@@ -10307,6 +10318,7 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
     /// exists in the clap command tree and is not already in `COMMAND_TIERS`.
     const TIER_SKIP_LIST: &[&str] = &[
         // Local / operator / setup commands (no /v1 endpoint).
+        "studio",
         "init",
         "start",
         "stop",
@@ -11252,5 +11264,49 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
             }
             _ => panic!("expected evals convergence"),
         }
+    }
+
+    #[test]
+    fn studio_subcommand_parses_defaults_and_appears_in_help() {
+        use commands::studio::{DEFAULT_STUDIO_URL, StudioSlice};
+
+        match Cli::parse_from(["enscrive", "studio"]).command {
+            Commands::Studio(args) => {
+                assert_eq!(args.path, None);
+                assert_eq!(args.slice, StudioSlice::Developer);
+                assert_eq!(args.lens, None);
+                assert_eq!(args.url, DEFAULT_STUDIO_URL);
+                assert!(!args.no_splash);
+            }
+            _ => panic!("expected studio command"),
+        }
+
+        match Cli::parse_from([
+            "enscrive",
+            "studio",
+            "/tmp/project",
+            "--slice",
+            "docs",
+            "--lens",
+            "api",
+            "--url",
+            "http://127.0.0.1:4190",
+            "--no-splash",
+        ])
+        .command
+        {
+            Commands::Studio(args) => {
+                assert_eq!(args.path, Some(std::path::PathBuf::from("/tmp/project")));
+                assert_eq!(args.slice, StudioSlice::Docs);
+                assert_eq!(args.lens.as_deref(), Some("api"));
+                assert_eq!(args.url, "http://127.0.0.1:4190");
+                assert!(args.no_splash);
+            }
+            _ => panic!("expected studio command"),
+        }
+
+        let help = command_for_test().render_help().to_string();
+        assert!(help.contains("studio"));
+        assert!(help.contains("--slice developer"));
     }
 }
