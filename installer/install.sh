@@ -744,6 +744,7 @@ echo "Next steps:"
 echo "  enscrive init --mode self-managed # fetch service stack + run locally (supported today)"
 echo "  enscrive init --mode managed      # api.enscrive.io (pre-launch — not yet accepting connections)"
 if [ "$SUITE" -eq 1 ]; then
+    echo "  enscrive studio                   # launch Unified Enscrive Studio (Developer / Canvas / Code / Docs)"
     echo "  Workstation suite installed: $STAGED_BINARIES"
 fi
 echo ""
