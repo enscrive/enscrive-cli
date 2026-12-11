@@ -593,6 +593,52 @@ stage_and_verify_binary() {
         fi
         echo "cosign: bundle verified OK."
     fi
+
+    # If the verified manifest artifact is a .tar.gz archive (e.g. enscrive-code.tar.gz),
+    # safely unpack it AFTER SHA-256 + cosign verification and extract the target binary.
+    case "$_bin_url" in
+        *.tar.gz)
+            require_cmd tar
+            _archive_tmp="$TMPDIR_WORK/${_bin}.tar.gz"
+            _unpack_dir="$TMPDIR_WORK/unpack-${_bin}"
+            mv "$_bin_tmp" "$_archive_tmp"
+
+            # Fail closed on absolute paths or `..` traversal segments inside the tarball.
+            _tar_entries="$(tar -tzf "$_archive_tmp")" || {
+                echo "error: failed to inspect archive for $_bin" >&2
+                exit 1
+            }
+            printf '%s\n' "$_tar_entries" | while IFS= read -r _entry; do
+                case "$_entry" in
+                    /*|..|../*|*/..|*/../*)
+                        echo "error: unsafe path in archive for $_bin: $_entry" >&2
+                        exit 1
+                        ;;
+                esac
+            done || exit 1
+
+            mkdir -p "$_unpack_dir"
+            tar -xzf "$_archive_tmp" -C "$_unpack_dir"
+
+            _extracted=""
+            if [ -f "$_unpack_dir/$_bin" ] && [ ! -L "$_unpack_dir/$_bin" ]; then
+                _extracted="$_unpack_dir/$_bin"
+            else
+                for _cand in "$_unpack_dir"/*/"$_bin"; do
+                    if [ -f "$_cand" ] && [ ! -L "$_cand" ]; then
+                        _extracted="$_cand"
+                        break
+                    fi
+                done
+            fi
+            if [ -z "$_extracted" ]; then
+                echo "error: archive for $_bin did not contain a regular '$_bin' executable" >&2
+                exit 1
+            fi
+            mv "$_extracted" "$_bin_tmp"
+            echo "Extracted $_bin from verified archive."
+            ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------

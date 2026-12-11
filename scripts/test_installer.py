@@ -747,8 +747,8 @@ class SuiteModeInstallerTests(unittest.TestCase):
         omit = omit_tools or set()
         required_tools = [
             "sh", "curl", "sha256sum", "shasum", "mktemp", "uname", "rm",
-            "mkdir", "cp", "chmod", "cut", "awk", "python3", "jq", "ls", "cat",
-            "tr", "printf",
+            "mkdir", "cp", "mv", "chmod", "cut", "awk", "python3", "jq", "ls", "cat",
+            "tr", "printf", "tar", "gzip",
         ]
         for tool in required_tools:
             if tool in omit:
@@ -962,6 +962,74 @@ class SuiteModeInstallerTests(unittest.TestCase):
         self.assertEqual((prefix_awk / "enscrive").read_bytes(), self.fixtures["enscrive"])
         self.assertEqual((prefix_awk / "enscrive-code").read_bytes(), self.fixtures["enscrive-code"])
         self.assertFalse((prefix_awk / "enscrive-canvas").exists())
+
+    def test_suite_extracts_verified_tar_gz_archive_and_rejects_path_traversal(self):
+        import io
+        import tarfile
+
+        def make_tgz(member_name: str, payload: bytes) -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                info = tarfile.TarInfo(name=member_name)
+                info.size = len(payload)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(payload))
+            return buf.getvalue()
+
+        good_tgz = make_tgz(
+            "enscrive-code-v20261209-2312-linux-x86_64/enscrive-code",
+            self.fixtures["enscrive-code"],
+        )
+        bad_tgz = make_tgz("../escape/enscrive-code", self.fixtures["enscrive-code"])
+
+        routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
+        httpd, hits = _start_fixture_server(routes)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        routes["/enscrive"] = (200, self.fixtures["enscrive"], {})
+        routes["/enscrive.bundle"] = (200, b"{}", {})
+        routes["/enscrive-code.tar.gz"] = (200, good_tgz, {})
+        routes["/enscrive-code.tar.gz.bundle"] = (200, b"{}", {})
+        routes["/latest.json"] = (
+            200,
+            _make_suite_manifest({
+                "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
+                "enscrive-code": (f"{base}/enscrive-code.tar.gz", _sha256_bytes(good_tgz), len(good_tgz)),
+            }),
+            {"Content-Type": "application/json"},
+        )
+
+        prefix_ok = self.tmp / "prefix-suite-tgz"
+        proc_ok = self._run_with_custom_cosign(
+            [f"--target={TEST_TARGET}", f"--prefix={prefix_ok}", f"--manifest-url={base}/latest.json", "--suite"],
+            cosign_script="#!/bin/sh\nexit 0\n",
+        )
+        self.assertEqual(proc_ok.returncode, 0, f"stdout={proc_ok.stdout}\nstderr={proc_ok.stderr}")
+        self.assertEqual((prefix_ok / "enscrive-code").read_bytes(), self.fixtures["enscrive-code"])
+        self.assertIn("/enscrive-code.tar.gz.bundle", hits)
+
+        # Path traversal tarball must fail closed atomically
+        routes["/bad-code.tar.gz"] = (200, bad_tgz, {})
+        routes["/bad-code.tar.gz.bundle"] = (200, b"{}", {})
+        routes["/bad-tgz.json"] = (
+            200,
+            _make_suite_manifest({
+                "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
+                "enscrive-code": (f"{base}/bad-code.tar.gz", _sha256_bytes(bad_tgz), len(bad_tgz)),
+            }),
+            {"Content-Type": "application/json"},
+        )
+        prefix_bad = self.tmp / "prefix-suite-bad-tgz"
+        proc_bad = self._run_with_custom_cosign(
+            [f"--target={TEST_TARGET}", f"--prefix={prefix_bad}", f"--manifest-url={base}/bad-tgz.json", "--suite"],
+            cosign_script="#!/bin/sh\nexit 0\n",
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("unsafe path in archive", proc_bad.stderr)
+        self.assertFalse((prefix_bad / "enscrive").exists())
+        self.assertFalse((prefix_bad / "enscrive-code").exists())
 
 
 if __name__ == "__main__":
