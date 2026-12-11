@@ -165,4 +165,130 @@ fi
 
 echo ""
 echo "PASS: binary installed at $INSTALLED_BIN with mode 755 and correct SHA256."
+
+# ---------------------------------------------------------------------------
+# Workstation suite smoke test (--suite)
+# Verifies that --suite installs `enscrive` PLUS available companion binaries
+# listed in the manifest while skipping unavailable companions cleanly, and
+# that default mode (without --suite) installs ONLY `enscrive`.
+# ---------------------------------------------------------------------------
+COMP_CODE="$SMOKE_DIR/enscrive-code-fixture"
+COMP_CANVAS="$SMOKE_DIR/enscrive-canvas-fixture"
+printf '#!/bin/sh\necho enscrive-code-fixture\n' > "$COMP_CODE"
+printf '#!/bin/sh\necho enscrive-canvas-fixture\n' > "$COMP_CANVAS"
+chmod 0755 "$COMP_CODE" "$COMP_CANVAS"
+
+if command -v sha256sum >/dev/null 2>&1; then
+    COMP_CODE_SHA="$(sha256sum "$COMP_CODE" | cut -d' ' -f1)"
+    COMP_CANVAS_SHA="$(sha256sum "$COMP_CANVAS" | cut -d' ' -f1)"
+else
+    COMP_CODE_SHA="$(shasum -a 256 "$COMP_CODE" | cut -d' ' -f1)"
+    COMP_CANVAS_SHA="$(shasum -a 256 "$COMP_CANVAS" | cut -d' ' -f1)"
+fi
+COMP_CODE_SIZE="$(wc -c < "$COMP_CODE" | tr -d ' ')"
+COMP_CANVAS_SIZE="$(wc -c < "$COMP_CANVAS" | tr -d ' ')"
+
+cat > "$SMOKE_DIR/suite.json" <<JSON
+{
+  "schema_version": 3,
+  "version": "0.0.0-smoke",
+  "released_at": "2026-12-11T00:00:00Z",
+  "channel": "dev",
+  "binaries": {
+    "enscrive": {
+      "source_version": "0.0.0-smoke",
+      "platforms": {
+        "$LOCAL_TARGET": {
+          "url": "$FIXTURE_FILE_URL",
+          "sha256": "$FIXTURE_SHA",
+          "size_bytes": $FIXTURE_SIZE
+        }
+      }
+    },
+    "enscrive-code": {
+      "source_version": "0.0.0-smoke",
+      "platforms": {
+        "$LOCAL_TARGET": {
+          "url": "file://$COMP_CODE",
+          "sha256": "$COMP_CODE_SHA",
+          "size_bytes": $COMP_CODE_SIZE
+        }
+      }
+    },
+    "enscrive-canvas": {
+      "source_version": "0.0.0-smoke",
+      "platforms": {
+        "$LOCAL_TARGET": {
+          "url": "file://$COMP_CANVAS",
+          "sha256": "$COMP_CANVAS_SHA",
+          "size_bytes": $COMP_CANVAS_SIZE
+        }
+      }
+    }
+  },
+  "compatibility": {
+    "min_cli_version": "0.0.0-smoke"
+  },
+  "signature": null
+}
+JSON
+
+SUITE_MANIFEST_URL="file://$SMOKE_DIR/suite.json"
+DEFAULT_SUITE_PREFIX="$SMOKE_DIR/install-default-$$"
+SUITE_PREFIX="$SMOKE_DIR/install-suite-$$"
+
+# Default invocation against multi-binary manifest MUST still install ONLY enscrive.
+sh "$INSTALL_SH" \
+    --manifest-url="$SUITE_MANIFEST_URL" \
+    --prefix="$DEFAULT_SUITE_PREFIX" \
+    --insecure
+
+if [ ! -f "$DEFAULT_SUITE_PREFIX/enscrive" ] \
+    || [ -e "$DEFAULT_SUITE_PREFIX/enscrive-code" ] \
+    || [ -e "$DEFAULT_SUITE_PREFIX/enscrive-canvas" ]; then
+    echo "FAIL: default install without --suite must install ONLY enscrive" >&2
+    exit 1
+fi
+
+# Opt-in --suite installs enscrive + available companions, skips absent ones cleanly.
+sh "$INSTALL_SH" \
+    --manifest-url="$SUITE_MANIFEST_URL" \
+    --prefix="$SUITE_PREFIX" \
+    --suite \
+    --insecure
+
+for _pair in \
+    "enscrive:$FIXTURE_SHA" \
+    "enscrive-code:$COMP_CODE_SHA" \
+    "enscrive-canvas:$COMP_CANVAS_SHA"; do
+    _name="${_pair%%:*}"
+    _want_sha="${_pair#*:}"
+    _path="$SUITE_PREFIX/$_name"
+    if [ ! -f "$_path" ]; then
+        echo "FAIL: --suite did not install $_path" >&2
+        exit 1
+    fi
+    _mode="$(stat -c '%a' "$_path" 2>/dev/null || stat -f '%OLp' "$_path" 2>/dev/null)"
+    if [ "$_mode" != "755" ]; then
+        echo "FAIL: expected mode 755 for $_path, got $_mode" >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        _got_sha="$(sha256sum "$_path" | cut -d' ' -f1)"
+    else
+        _got_sha="$(shasum -a 256 "$_path" | cut -d' ' -f1)"
+    fi
+    if [ "$_got_sha" != "$_want_sha" ]; then
+        echo "FAIL: SHA256 mismatch for $_path" >&2
+        exit 1
+    fi
+done
+
+if [ -e "$SUITE_PREFIX/enscrive-studio" ] || [ -e "$SUITE_PREFIX/enscrive-docs" ]; then
+    echo "FAIL: --suite created unexpected files for companions absent from manifest" >&2
+    exit 1
+fi
+
+echo ""
+echo "PASS: --suite installed enscrive + enscrive-code + enscrive-canvas with mode 755 and verified SHA256."
 exit 0

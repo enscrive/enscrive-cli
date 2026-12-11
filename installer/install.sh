@@ -41,6 +41,11 @@
 #   --target=<triple>     Override platform detection (e.g. for cross-machine prep)
 #   --prefix=<dir>        Override install directory (default: ~/.local/bin)
 #   --manifest-url=<url>  Override manifest URL (used by smoke tests and CI)
+#   --suite               Also install any available workstation companion binaries
+#                         listed in the manifest (enscrive-code, enscrive-canvas,
+#                         enscrive-studio, enscrive-docs), enforcing mandatory
+#                         SHA-256 + Fulcio/Rekor cosign .bundle verification on
+#                         every binary identically to enscrive
 #   --local               Accept an unsigned locally built binary ONLY when the
 #                         manifest (and binary) URL host is strictly localhost,
 #                         127.0.0.1, or [::1]. SHA-256 is still verified.
@@ -82,6 +87,8 @@ PREFIX="${ENSCRIVE_INSTALL_PREFIX:-$DEFAULT_PREFIX}"
 TARGET_OVERRIDE=""
 INSECURE=0
 LOCAL=0
+SUITE=0
+SUITE_COMPANIONS="enscrive-code enscrive-canvas enscrive-studio enscrive-docs"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -91,6 +98,7 @@ for arg in "$@"; do
         --target=*)   TARGET_OVERRIDE="${arg#--target=}" ;;
         --prefix=*)   PREFIX="${arg#--prefix=}" ;;
         --manifest-url=*) MANIFEST_URL="${arg#--manifest-url=}" ;;
+        --suite)      SUITE=1 ;;
         --local)      LOCAL=1 ;;
         --insecure)   INSECURE=1 ;;
         --help|-h)
@@ -101,6 +109,10 @@ Options:
   --target=<triple>     Override platform detection
   --prefix=<dir>        Install directory (default: ~/.local/bin)
   --manifest-url=<url>  Override manifest URL (for testing/CI)
+  --suite               Also install available workstation companion binaries
+                        from the manifest (enscrive-code, enscrive-canvas,
+                        enscrive-studio, enscrive-docs) with mandatory SHA-256
+                        and Fulcio/Rekor cosign verification on every binary
   --local               Accept an unsigned locally built binary ONLY when the
                         manifest URL host is strictly localhost, 127.0.0.1, or
                         [::1] (SHA-256 checksum is still verified)
@@ -314,65 +326,64 @@ sha256_file() {
 #   }
 # }
 # ---------------------------------------------------------------------------
-extract_field() {
+extract_binary_field() {
     _manifest="$1"   # path to manifest JSON file
-    _target="$2"     # target triple string
-    _field="$3"      # "url" or "sha256"
+    _binary="$2"     # binary key under binaries (e.g. "enscrive", "enscrive-canvas")
+    _target="$3"     # target triple string
+    _field="$4"      # "url" or "sha256"
 
     # Prefer python3 (reliable JSON parsing); then jq; then a brace-aware awk
-    # scoped to the binaries.enscrive sub-object specifically.
+    # scoped to the exact binaries.<binary> sub-object specifically.
     #
     # CRITICAL: the awk fallback MUST be scope-aware. The cross-repo manifest
-    # contains four `binaries.<repo>.platforms.<target>` blocks (enscrive,
-    # enscrive-developer, enscrive-observe, enscrive-embed) — each uses the
-    # same target triple keys. Earlier this fallback matched the first
-    # occurrence of the target string in the file and silently installed the
-    # wrong binary (whichever repo happened to appear first in the manifest's
-    # JSON), so tracking depth via brace count is required.
+    # contains multiple `binaries.<name>.platforms.<target>` blocks — each uses
+    # the same target triple keys. Tracking brace depth inside the exact quoted
+    # binary key prevents matching another binary's entry.
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$_manifest" "$_target" "$_field" <<'PY'
+        python3 - "$_manifest" "$_binary" "$_target" "$_field" <<'PY'
 import json, sys, pathlib
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-target   = sys.argv[2]
-field    = sys.argv[3]
+binary   = sys.argv[2]
+target   = sys.argv[3]
+field    = sys.argv[4]
 try:
-    entry = manifest["binaries"]["enscrive"]["platforms"][target]
-    print(entry[field])
-except KeyError as e:
+    entry = manifest["binaries"][binary]["platforms"][target]
+    val = entry[field]
+    if not isinstance(val, str) or not val:
+        raise KeyError(field)
+    print(val)
+except (KeyError, TypeError) as e:
     print(f"error: manifest key not found: {e}", file=sys.stderr)
     sys.exit(1)
 PY
     elif command -v jq >/dev/null 2>&1; then
-        jq -er --arg target "$_target" --arg field "$_field" \
-            '.binaries.enscrive.platforms[$target][$field]' "$_manifest"
+        jq -er --arg binary "$_binary" --arg target "$_target" --arg field "$_field" \
+            '.binaries[$binary].platforms[$target][$field]' "$_manifest"
     else
-        # Brace-aware awk fallback. Enters enscrive scope on `"enscrive":`
-        # (rejecting `"enscrive-developer":` etc. via the trailing `\":`
-        # marker plus a length check), counts depth across braces, and only
-        # extracts the target's field while inside that scope at depth >= 1.
-        awk -v target="$_target" -v field="$_field" '
-            BEGIN { in_enscrive = 0; depth = 0; in_target = 0 }
+        # Brace-aware awk fallback scoped to `"<binary>": { ... }`.
+        awk -v bin="$_binary" -v target="$_target" -v field="$_field" '
+            BEGIN { in_bin = 0; depth = 0; in_target = 0; target_depth = 0 }
             {
-                # Detect entry into the binaries.enscrive object. Match the
-                # exact key "enscrive": (NOT enscrive-developer, etc.).
-                if (!in_enscrive && match($0, /"enscrive"[[:space:]]*:[[:space:]]*\{/)) {
-                    in_enscrive = 1
-                    depth = 1
-                    next
-                }
-                if (in_enscrive) {
-                    # Count brace depth changes on this line.
+                if (!in_bin && match($0, "\"" bin "\"[[:space:]]*:[[:space:]]*\\{")) {
+                    in_bin = 1
                     line = $0
                     n_open = gsub(/\{/, "{", line)
                     n_close = gsub(/\}/, "}", line)
-                    depth += n_open - n_close
-                    if (depth <= 0) { in_enscrive = 0; in_target = 0; next }
-
-                    # Inside enscrive scope. Watch for the target key.
-                    if (match($0, "\"" target "\"[[:space:]]*:[[:space:]]*\\{")) {
+                    depth = n_open - n_close
+                    if (depth <= 0) { in_bin = 0 }
+                    next
+                }
+                if (in_bin) {
+                    line = $0
+                    n_open = gsub(/\{/, "{", line)
+                    n_close = gsub(/\}/, "}", line)
+                    if (!in_target && match($0, "\"" target "\"[[:space:]]*:[[:space:]]*\\{")) {
                         in_target = 1
+                        target_depth = depth + n_open - n_close
+                        depth = target_depth
                         next
                     }
+                    depth += n_open - n_close
                     if (in_target && match($0, "\"" field "\"[[:space:]]*:[[:space:]]*\"[^\"]+\"")) {
                         n = split($0, parts, "\"")
                         for (i = 1; i <= n; i++) {
@@ -382,14 +393,205 @@ PY
                             }
                         }
                     }
-                    # Leaving the target sub-object on a closing brace at
-                    # the right depth: rough heuristic. Once the field is
-                    # found and printed the script exits; otherwise the
-                    # in_target flag persists until the enscrive-scope
-                    # closing brace drops depth back to 0.
+                    if (in_target && depth < target_depth) {
+                        in_target = 0
+                    }
+                    if (depth <= 0) { in_bin = 0; in_target = 0; next }
                 }
             }
         ' "$_manifest"
+    fi
+}
+
+# Backwards-compatible wrapper for extracting `enscrive` fields.
+extract_field() {
+    extract_binary_field "$1" "enscrive" "$2" "$3"
+}
+
+# Check whether binaries.<binary>.platforms.<target> is listed in the manifest.
+manifest_has_binary_target() {
+    _manifest="$1"
+    _binary="$2"
+    _target="$3"
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$_manifest" "$_binary" "$_target" <<'PY'
+import json, sys, pathlib
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+binary   = sys.argv[2]
+target   = sys.argv[3]
+entry = (manifest.get("binaries") or {}).get(binary)
+if isinstance(entry, dict) and isinstance(entry.get("platforms"), dict) and target in entry["platforms"]:
+    sys.exit(0)
+sys.exit(1)
+PY
+    elif command -v jq >/dev/null 2>&1; then
+        jq -e --arg binary "$_binary" --arg target "$_target" \
+            '((.binaries[$binary].platforms // {}) | type == "object") and ((.binaries[$binary].platforms // {}) | has($target))' \
+            "$_manifest" >/dev/null 2>&1
+    else
+        _probe="$(extract_binary_field "$_manifest" "$_binary" "$_target" "url" 2>/dev/null || true)"
+        [ -n "$_probe" ]
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# cosign identity pins (MANDATORY, ENS-82 — fail-closed, ENS-1014)
+#
+# Anchored at `^`, dots escaped, pinned to `.github/workflows/release.yml`
+# and `@refs/tags/` (security wave 3, ENS-6471) for every installable binary.
+# ---------------------------------------------------------------------------
+COSIGN_IDENTITY_REGEXP='^https://github\.com/enscrive/enscrive-cli/\.github/workflows/release\.yml@refs/tags/'
+COSIGN_OIDC_ISSUER='https://token.actions.githubusercontent.com'
+
+cosign_identity_for_binary() {
+    case "$1" in
+        enscrive)
+            printf '%s' "$COSIGN_IDENTITY_REGEXP"
+            ;;
+        enscrive-code)
+            printf '%s' '^https://github\.com/enscrive/enscrive-code/\.github/workflows/release\.yml@refs/tags/'
+            ;;
+        enscrive-canvas|enscrive-studio)
+            printf '%s' '^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/'
+            ;;
+        enscrive-docs)
+            printf '%s' '^https://github\.com/enscrive/enscrive-docs/\.github/workflows/release\.yml@refs/tags/'
+            ;;
+        *)
+            echo "error: no pinned cosign release identity for binary '$1'" >&2
+            return 1
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Stage, SHA-256 verify, and cosign-verify a single binary into TMPDIR_WORK.
+# Fails closed (exits 1) before anything is copied to PREFIX.
+# ---------------------------------------------------------------------------
+stage_and_verify_binary() {
+    _bin="$1"
+    _bin_tmp="$TMPDIR_WORK/$_bin"
+    _bundle_tmp="$TMPDIR_WORK/${_bin}.bundle"
+
+    _bin_url="$(extract_binary_field "$MANIFEST_PATH" "$_bin" "$TARGET" "url")"
+    _expected_sha="$(extract_binary_field "$MANIFEST_PATH" "$_bin" "$TARGET" "sha256")"
+
+    if [ -z "$_bin_url" ] || [ "$_bin_url" = "error:*" ]; then
+        echo "error: could not find binary URL for '$_bin' (target '$TARGET') in manifest" >&2
+        echo "       manifest: $MANIFEST_URL" >&2
+        exit 1
+    fi
+
+    if [ -z "$_expected_sha" ]; then
+        echo "error: could not find sha256 for '$_bin' (target '$TARGET') in manifest" >&2
+        exit 1
+    fi
+
+    if [ "$LOCAL" -eq 1 ]; then
+        if ! is_localhost_url "$_bin_url"; then
+            echo "" >&2
+            echo "error: --local refuses to download an unsigned binary from a non-localhost URL." >&2
+            echo "  binary:              $_bin" >&2
+            echo "  rejected binary URL: $_bin_url" >&2
+            echo "  allowed hosts: localhost, 127.0.0.1, [::1] (http:// or https:// only)" >&2
+            echo "" >&2
+            exit 1
+        fi
+    fi
+
+    echo "Downloading $_bin ($TARGET) ..."
+    if [ "$LOCAL" -eq 1 ]; then
+        curl -fSL --max-redirs 0 --proto '=http,https' --retry 3 --retry-delay 2 --max-time 0 \
+            --progress-bar \
+            "$_bin_url" -o "$_bin_tmp"
+    else
+        curl -fSL --retry 3 --retry-delay 2 --max-time 0 \
+            --progress-bar \
+            "$_bin_url" -o "$_bin_tmp"
+    fi
+
+    # SHA256 verification (mandatory — enforced in ALL modes including --local)
+    echo "Verifying SHA256 ($_bin) ..."
+    _actual_sha="$(sha256_file "$_bin_tmp")"
+    if [ "$_actual_sha" != "$_expected_sha" ]; then
+        echo "error: SHA256 mismatch for $_bin" >&2
+        echo "  expected: $_expected_sha" >&2
+        echo "  actual:   $_actual_sha" >&2
+        exit 1
+    fi
+    echo "SHA256 OK."
+
+    # cosign bundle verification (MANDATORY, ENS-82 — fail-closed, ENS-1014)
+    _bundle_url="${_bin_url}.bundle"
+    _bin_identity="$(cosign_identity_for_binary "$_bin")"
+
+    if [ "$INSECURE" -eq 1 ]; then
+        echo "" >&2
+        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+        echo "!! WARNING: --insecure passed. Skipping cosign signature verification. !!" >&2
+        echo "!! The binary ($_bin) about to be installed has NOT been verified      !!" >&2
+        echo "!! against enscrive's release identity via Fulcio/Rekor keyless        !!" >&2
+        echo "!! signing. Only proceed if you understand and accept the risk.        !!" >&2
+        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
+        echo "" >&2
+    elif [ "$LOCAL" -eq 1 ]; then
+        echo "NOTE: --local mode active for localhost manifest ($MANIFEST_URL); skipping cosign verification for $_bin (SHA256 verified)." >&2
+    else
+        if ! command -v cosign >/dev/null 2>&1; then
+            echo "" >&2
+            echo "error: cosign is required to verify this binary's signature but was not found on PATH." >&2
+            echo "" >&2
+            echo "  ENS-82 keyless signing is live for every enscrive release; this" >&2
+            echo "  installer fails closed rather than install an unverified binary from" >&2
+            echo "  a distribution with no WAF (see install.sh header)." >&2
+            echo "" >&2
+            echo "  Install cosign, then re-run this installer:" >&2
+            echo "    https://docs.sigstore.dev/cosign/system_config/installation/" >&2
+            echo "    macOS (Homebrew):  brew install cosign" >&2
+            echo "    Linux:             see the sigstore install docs above for your distro" >&2
+            echo "" >&2
+            echo "  If you explicitly accept the risk of installing an UNVERIFIED binary," >&2
+            echo "  re-run with --insecure. This is NOT recommended." >&2
+            echo "" >&2
+            exit 1
+        fi
+
+        echo "Fetching cosign bundle ($_bin) ..."
+        if ! curl -fsSL --max-time 10 "$_bundle_url" -o "$_bundle_tmp"; then
+            echo "" >&2
+            echo "error: failed to download cosign bundle: $_bundle_url" >&2
+            echo "" >&2
+            echo "  ENS-82 keyless signing is live; every release is expected to publish a" >&2
+            echo "  .bundle alongside its binary. A missing/unreachable bundle means either" >&2
+            echo "  the release was not signed or the download path is compromised — this" >&2
+            echo "  installer fails closed rather than install an unverified binary." >&2
+            echo "" >&2
+            echo "  If you explicitly accept the risk of installing an UNVERIFIED binary," >&2
+            echo "  re-run with --insecure. This is NOT recommended." >&2
+            echo "" >&2
+            exit 1
+        fi
+
+        echo "Verifying cosign bundle ($_bin) ..."
+        if ! cosign verify-blob \
+            --bundle "$_bundle_tmp" \
+            --certificate-identity-regexp "$_bin_identity" \
+            --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+            "$_bin_tmp"; then
+            echo "" >&2
+            echo "error: cosign bundle verification FAILED for $_bin." >&2
+            echo "" >&2
+            echo "  The downloaded binary does not match a valid signature from" >&2
+            echo "  Enscrive's pinned GitHub Actions release workflow. This can mean the" >&2
+            echo "  binary was tampered with in transit or at rest. Refusing to install." >&2
+            echo "" >&2
+            echo "  Do not bypass this with --insecure unless you fully understand and" >&2
+            echo "  accept the risk of installing a binary that failed verification." >&2
+            echo "" >&2
+            exit 1
+        fi
+        echo "cosign: bundle verified OK."
     fi
 }
 
@@ -430,7 +632,6 @@ TMPDIR_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT HUP INT TERM
 
 MANIFEST_PATH="$TMPDIR_WORK/latest.json"
-BINARY_TMP="$TMPDIR_WORK/enscrive"
 
 # ---------------------------------------------------------------------------
 # Fetch manifest
@@ -445,182 +646,37 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Parse url + sha256 from manifest
+# Stage and verify `enscrive` (always required) plus optional `--suite` binaries.
+# All selected binaries are verified BEFORE anything is copied into PREFIX so
+# a tampered or unsigned companion aborts cleanly with nothing installed.
 # ---------------------------------------------------------------------------
-BINARY_URL="$(extract_field "$MANIFEST_PATH" "$TARGET" "url")"
-EXPECTED_SHA="$(extract_field "$MANIFEST_PATH" "$TARGET" "sha256")"
+STAGED_BINARIES="enscrive"
+stage_and_verify_binary "enscrive"
 
-if [ -z "$BINARY_URL" ] || [ "$BINARY_URL" = "error:*" ]; then
-    echo "error: could not find binary URL for target '$TARGET' in manifest" >&2
-    echo "       manifest: $MANIFEST_URL" >&2
-    exit 1
-fi
-
-if [ -z "$EXPECTED_SHA" ]; then
-    echo "error: could not find sha256 for target '$TARGET' in manifest" >&2
-    exit 1
-fi
-
-if [ "$LOCAL" -eq 1 ]; then
-    if ! is_localhost_url "$BINARY_URL"; then
-        echo "" >&2
-        echo "error: --local refuses to download an unsigned binary from a non-localhost URL." >&2
-        echo "  rejected binary URL: $BINARY_URL" >&2
-        echo "  allowed hosts: localhost, 127.0.0.1, [::1] (http:// or https:// only)" >&2
-        echo "" >&2
-        exit 1
-    fi
+if [ "$SUITE" -eq 1 ]; then
+    echo ""
+    echo "Workstation suite mode (--suite): checking available companion binaries ..."
+    for _comp in $SUITE_COMPANIONS; do
+        if manifest_has_binary_target "$MANIFEST_PATH" "$_comp" "$TARGET"; then
+            stage_and_verify_binary "$_comp"
+            STAGED_BINARIES="$STAGED_BINARIES $_comp"
+        else
+            echo "Skipping $_comp (not published for $TARGET in this manifest)."
+        fi
+    done
 fi
 
 # ---------------------------------------------------------------------------
-# Download binary
-# ---------------------------------------------------------------------------
-echo "Downloading enscrive ($TARGET) ..."
-if [ "$LOCAL" -eq 1 ]; then
-    curl -fSL --max-redirs 0 --proto '=http,https' --retry 3 --retry-delay 2 --max-time 0 \
-        --progress-bar \
-        "$BINARY_URL" -o "$BINARY_TMP"
-else
-    curl -fSL --retry 3 --retry-delay 2 --max-time 0 \
-        --progress-bar \
-        "$BINARY_URL" -o "$BINARY_TMP"
-fi
-
-# ---------------------------------------------------------------------------
-# SHA256 verification (mandatory — enforced in ALL modes including --local)
-# ---------------------------------------------------------------------------
-echo "Verifying SHA256 ..."
-ACTUAL_SHA="$(sha256_file "$BINARY_TMP")"
-if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-    echo "error: SHA256 mismatch" >&2
-    echo "  expected: $EXPECTED_SHA" >&2
-    echo "  actual:   $ACTUAL_SHA" >&2
-    exit 1
-fi
-echo "SHA256 OK."
-
-# ---------------------------------------------------------------------------
-# cosign bundle verification (MANDATORY, ENS-82 — fail-closed, ENS-1014)
-#
-# ENS-82 keyless signing (Fulcio/Rekor, no COSIGN_* key material) is live
-# platform-wide: every release publishes a .bundle alongside its binary
-# (.github/workflows/release.yml, "cosign keyless signing" job). This
-# installer is served from install.enscrive.io, a CloudFront distribution
-# with no WAF (see file header) — cosign verification is the only barrier
-# between a tampered/unsigned binary and an unattended `curl | sh`.
-#
-# Missing cosign, a missing/undownloadable bundle, or a failed verification
-# now HARD-FAILS the install (non-zero exit, nothing is installed). The only
-# bypasses are `--local` (strictly localhost/127.0.0.1/[::1] manifest and
-# binary URLs, still enforcing SHA-256) and `--insecure` (prints a loud
-# warning).
-#
-# The identity regexp below is the same pin enscrive-deploy applies when it
-# verifies fleet components (src/signature.rs::identity_regexp) — anchored at
-# `^` and `$`, dots escaped, and pinned to the release.yml workflow file
-# rather than the repo alone. All these matter: cosign matches the identity
-# regexp unanchored, so an unanchored pattern can match a substring of some
-# other signer's identity; and a repo-only pin (`.../enscrive-cli/.*`) would
-# accept a certificate minted by ANY workflow in this repo that holds
-# `id-token: write`, not just the release pipeline. Verified against the
-# published v20260710-2039 bundle, whose SAN is
-# `https://github.com/enscrive/enscrive-cli/.github/workflows/release.yml@refs/tags/v20260710-2039`.
-#
-# Anchored to `@refs/tags/` (security wave 3, ENS-6471): release.yml's
-# `publish` job now requires `GITHUB_REF == refs/tags/<ref_name>` for EVERY
-# successful run, tag-push or workflow_dispatch alike, so no run of the
-# hardened pipeline can ever sign from `@refs/heads/<branch>` again — a
-# dispatch against a branch now fails before anything is built, let alone
-# signed. Before landing this, confirm the CURRENTLY LIVE/pinned dev release
-# (enscrive-deploy's channels/dev.toml override for this component) was
-# itself signed by the hardened, tag-only pipeline; a still-live release
-# signed under the old `@refs/heads/<branch>` identity would fail this
-# installer's verification the moment this regexp tightens.
-# ---------------------------------------------------------------------------
-COSIGN_IDENTITY_REGEXP='^https://github\.com/enscrive/enscrive-cli/\.github/workflows/release\.yml@refs/tags/'
-COSIGN_OIDC_ISSUER='https://token.actions.githubusercontent.com'
-BUNDLE_URL="${BINARY_URL}.bundle"
-BUNDLE_TMP="$TMPDIR_WORK/enscrive.bundle"
-
-if [ "$INSECURE" -eq 1 ]; then
-    echo "" >&2
-    echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-    echo "!! WARNING: --insecure passed. Skipping cosign signature verification. !!" >&2
-    echo "!! The binary about to be installed has NOT been cryptographically     !!" >&2
-    echo "!! verified against enscrive's release identity (github.com/enscrive/  !!" >&2
-    echo "!! enscrive-cli via Fulcio/Rekor keyless signing). Only proceed if you  !!" >&2
-    echo "!! understand and accept the supply-chain risk.                        !!" >&2
-    echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-    echo "" >&2
-elif [ "$LOCAL" -eq 1 ]; then
-    echo "NOTE: --local mode active for localhost manifest ($MANIFEST_URL); skipping cosign verification (SHA256 verified)." >&2
-else
-    if ! command -v cosign >/dev/null 2>&1; then
-        echo "" >&2
-        echo "error: cosign is required to verify this binary's signature but was not found on PATH." >&2
-        echo "" >&2
-        echo "  ENS-82 keyless signing is live for every enscrive-cli release; this" >&2
-        echo "  installer fails closed rather than install an unverified binary from" >&2
-        echo "  a distribution with no WAF (see install.sh header)." >&2
-        echo "" >&2
-        echo "  Install cosign, then re-run this installer:" >&2
-        echo "    https://docs.sigstore.dev/cosign/system_config/installation/" >&2
-        echo "    macOS (Homebrew):  brew install cosign" >&2
-        echo "    Linux:             see the sigstore install docs above for your distro" >&2
-        echo "" >&2
-        echo "  If you explicitly accept the risk of installing an UNVERIFIED binary," >&2
-        echo "  re-run with --insecure. This is NOT recommended." >&2
-        echo "" >&2
-        exit 1
-    fi
-
-    echo "Fetching cosign bundle ..."
-    if ! curl -fsSL --max-time 10 "$BUNDLE_URL" -o "$BUNDLE_TMP"; then
-        echo "" >&2
-        echo "error: failed to download cosign bundle: $BUNDLE_URL" >&2
-        echo "" >&2
-        echo "  ENS-82 keyless signing is live; every release is expected to publish a" >&2
-        echo "  .bundle alongside its binary. A missing/unreachable bundle means either" >&2
-        echo "  the release was not signed or the download path is compromised — this" >&2
-        echo "  installer fails closed rather than install an unverified binary." >&2
-        echo "" >&2
-        echo "  If you explicitly accept the risk of installing an UNVERIFIED binary," >&2
-        echo "  re-run with --insecure. This is NOT recommended." >&2
-        echo "" >&2
-        exit 1
-    fi
-
-    echo "Verifying cosign bundle ..."
-    if ! cosign verify-blob \
-        --bundle "$BUNDLE_TMP" \
-        --certificate-identity-regexp "$COSIGN_IDENTITY_REGEXP" \
-        --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
-        "$BINARY_TMP"; then
-        echo "" >&2
-        echo "error: cosign bundle verification FAILED." >&2
-        echo "" >&2
-        echo "  The downloaded binary does not match a valid signature from" >&2
-        echo "  github.com/enscrive/enscrive-cli's release workflow. This can mean the" >&2
-        echo "  binary was tampered with in transit or at rest. Refusing to install." >&2
-        echo "" >&2
-        echo "  Do not bypass this with --insecure unless you fully understand and" >&2
-        echo "  accept the risk of installing a binary that failed verification." >&2
-        echo "" >&2
-        exit 1
-    fi
-    echo "cosign: bundle verified OK."
-fi
-
-# ---------------------------------------------------------------------------
-# Install
+# Install all verified binaries
 # ---------------------------------------------------------------------------
 mkdir -p "$PREFIX"
-INSTALL_PATH="$PREFIX/enscrive"
-cp "$BINARY_TMP" "$INSTALL_PATH"
-chmod 0755 "$INSTALL_PATH"
-
 echo ""
-echo "Installed: $INSTALL_PATH"
+for _inst_bin in $STAGED_BINARIES; do
+    _install_path="$PREFIX/$_inst_bin"
+    cp "$TMPDIR_WORK/$_inst_bin" "$_install_path"
+    chmod 0755 "$_install_path"
+    echo "Installed: $_install_path"
+done
 echo ""
 
 # Check whether PREFIX is on PATH and advise if not.
@@ -641,6 +697,9 @@ esac
 echo "Next steps:"
 echo "  enscrive init --mode self-managed # fetch service stack + run locally (supported today)"
 echo "  enscrive init --mode managed      # api.enscrive.io (pre-launch — not yet accepting connections)"
+if [ "$SUITE" -eq 1 ]; then
+    echo "  Workstation suite installed: $STAGED_BINARIES"
+fi
 echo ""
 # Docs home for the public CLI (PUBLIC-CLI-DOCS proposal §4, venue B).
 echo "Docs: https://enscrive.io/docs"
