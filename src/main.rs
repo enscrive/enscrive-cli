@@ -325,6 +325,24 @@ enum Commands {
 
     /// Author, diff, plan, apply, and roll back Git-native Enscrive Migrations
     Migrate(commands::migrate::MigrateArgs),
+
+    /// Derive atomic assertions, UTF-8 spans, and coalesced draft records from prose or related records
+    Derive(commands::platform::DeriveArgs),
+
+    /// Promote a draft or proposed Canvas record to active and trigger matching workflows
+    Solidify(commands::platform::SolidifyArgs),
+
+    /// Tag a verbatim assertion quote onto an existing mutable Canvas record
+    TagAssertion(commands::platform::TagAssertionArgs),
+
+    /// Verify live ledger and disk rent calculations against the frozen Python analog oracle
+    Analog(commands::platform::AnalogArgs),
+
+    /// Run live physical cross-tenant LanceDB fail-closed isolation drills
+    Isolation(commands::platform::IsolationArgs),
+
+    /// Assemble or inspect North Star charters and compiled pillar lenses
+    NorthStar(commands::platform::NorthStarArgs),
 }
 
 /// License subcommands.
@@ -3440,9 +3458,7 @@ async fn run_evals_from_url(client: &client::EnscriveClient, args: &FromUrlArgs,
     // even when embed/ingest is unhealthy; the job will fail at the ingest
     // phase in that case but the dataset_id is already populated on the job
     // row before any embed RPC (W-001 confirmed this at job_runner.rs:603-624).
-    let corpus_id = args.corpus_id.clone().unwrap_or_else(|| {
-        uuid_v4_simple()
-    });
+    let corpus_id = args.corpus_id.clone().unwrap_or_else(uuid_v4_simple);
 
     let mut launch_body = json!({
         "dataset_url": dataset_id,
@@ -4583,6 +4599,12 @@ fn cmd_key_for_command(cmd: &Commands) -> Option<&'static str> {
             commands::migrate::MigrateSubcommand::Up(_) => "migrate up",
             commands::migrate::MigrateSubcommand::Rollback(_) => "migrate rollback",
         },
+        Commands::Derive(_)
+        | Commands::Solidify(_)
+        | Commands::TagAssertion(_)
+        | Commands::Analog(_)
+        | Commands::Isolation(_)
+        | Commands::NorthStar(_) => return None,
         // Local/operator/license commands: no tier gating.
         Commands::Init(_)
         | Commands::Start(_)
@@ -4691,7 +4713,13 @@ async fn main() {
         | Commands::Env(_)
         | Commands::Pack(_)
         | Commands::Workflow(_)
-        | Commands::Migrate(_) => None,
+        | Commands::Migrate(_)
+        | Commands::Derive(_)
+        | Commands::Solidify(_)
+        | Commands::TagAssertion(_)
+        | Commands::Analog(_)
+        | Commands::Isolation(_)
+        | Commands::NorthStar(_) => None,
         _ => match local::resolve_api_context(
             cli.profile.as_deref(),
             cli.endpoint.clone().or_else(|| cli.api_url.clone()),
@@ -7219,6 +7247,72 @@ async fn main() {
                 output_format: fmt,
             };
             commands::migrate::run_migrate(&gctx, args).await;
+        }
+        Commands::Derive(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            commands::platform::run_derive(&gctx, args).await;
+        }
+        Commands::Solidify(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            commands::platform::run_solidify(&gctx, args).await;
+        }
+        Commands::TagAssertion(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            commands::platform::run_tag_assertion(&gctx, args).await;
+        }
+        Commands::Analog(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            commands::platform::run_analog(&gctx, args).await;
+        }
+        Commands::Isolation(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            commands::platform::run_isolation(&gctx, args).await;
+        }
+        Commands::NorthStar(args) => {
+            let gctx = unified_cli::GlobalCliContext {
+                profile: cli.profile.clone(),
+                endpoint: cli.endpoint.clone(),
+                api_url: cli.api_url.clone(),
+                api_key: cli.api_key.clone(),
+                embedding_provider_key: cli.embedding_provider_key.clone(),
+                output_format: fmt,
+            };
+            commands::platform::run_north_star(&gctx, args).await;
         }
         Commands::License { sub } => match sub {
             LicenseSubcommand::Activate(args) => {
@@ -10233,6 +10327,14 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
         // Pure local migration file scaffolding commands (no /v1 endpoint).
         "migrate init",
         "migrate new",
+        // Canvas Studio (/api/canvas/*) platform parity commands (no /v1 endpoint).
+        "derive",
+        "solidify",
+        "tag-assertion",
+        "analog verify",
+        "isolation drill",
+        "north-star assemble",
+        "north-star show",
     ];
 
     fn walk_leaves(cmd: &clap::Command, prefix: &str, out: &mut Vec<String>) {
