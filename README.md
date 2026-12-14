@@ -315,7 +315,7 @@ Leaving `--score-threshold` unset returns the top `--limit` matches ranked by sc
 
 Enscrive runs on three plans:
 
-- **Free self-hosted** — run the full stack on your machine, forever, for free, **for noncommercial dev/eval/exploration** (see [License](#license)). You pay your own embedding-provider costs. Chunking, embedding, and neural search are the core loop you get. Production or commercial self-hosted use requires a commercial license.
+- **Free self-hosted** — run signed Enscrive binaries on your machine for free forever for personal non-commercial use and learning, plus a **30-day commercial evaluation right** on real internal work repositories and datasets (under [ESL-1.0](https://enscrive.io/license); see [License](#license)). You pay your own embedding-provider costs. Chunking, embedding, and neural search are the core loop you get. Commercial, production, or institutional use requires a paid Solo, Pro, or Enterprise subscription.
 - **Professional** — adds first-class evals, voice-gated promotion across Dev/Staging/Prod, daily backups, structured data portability, and extended audit retention. Cloud-managed or self-hosted with a license.
 - **Enterprise** — adds dedicated tenancy, SSO enforcement, BYOK encryption-at-rest, VPC peering, compliance attestations, and an uptime SLA.
 
@@ -398,27 +398,26 @@ Issues and PRs welcome at [github.com/enscrive/enscrive-cli](https://github.com/
 
 ## License
 
-Enscrive CLI is licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)**. Licensor: Enscrive.
+`enscrive-cli` (this repository — the CLI, installer, open surface contract, and
+client-side Picodollar invoice verifier) is open source under the **[Apache License, Version 2.0](LICENSE)** (`SPDX-License-Identifier: Apache-2.0`). See
+[NOTICE](NOTICE) for copyright attribution and [TRADEMARKS.md](TRADEMARKS.md)
+for brand and trademark policy.
 
-**Free for noncommercial use only — exploratory, evaluation, and development.**
-Download it, run it, and build against Enscrive as your neural backend to learn
-and prototype, for free, forever.
+Official signed workstation applications and self-managed engine binaries
+downloaded by this CLI (via `install.enscrive.io` or `enscrive init`) are
+governed separately by the **[Enscrive Software License 1.0 (ESL-1.0)](https://enscrive.io/license)**
+(Copyright © 2026 Enscrive IO LLC):
 
-**Production or commercial use requires a paid license:**
+- **Personal Non-Commercial Use & Learning:** free forever for individuals on
+  their own devices.
+- **30-Day Commercial Evaluation:** evaluate on real internal work repositories
+  and datasets for up to 30 calendar days, non-production.
+- **Commercial, Production, and Institutional Use:** requires an active paid
+  **Solo**, **Pro**, or **Enterprise** subscription, or a separate written
+  Commercial License / Enterprise Agreement (academic, research, and nonprofit
+  grants available upon written request via `inquire@enscrive.io`).
 
-- **Managed** (`api.enscrive.io`): an Enscrive **subscription** with metered
-  billing. Not yet on sale — the managed plane is pre-launch and refuses
-  connections, so self-managed is the only path today.
-- **Self-managed** (CLI / self-hosted stack): an Enscrive **commercial license**.
-- **Enterprise**: a **custom agreement**.
-
-"Commercial use" includes serving end users, generating revenue, or running a
-commercial workload — whether managed or self-managed. The CLI download/run path
-stays frictionless and requires no signup; the *license*, not a technical lock,
-bounds the free grant to noncommercial dev/eval/exploration.
-
-Terms and pricing: [enscrive.io/pricing](https://enscrive.io/pricing). See
-[LICENSE](LICENSE) for the full PolyForm Noncommercial 1.0.0 text.
+Terms, full `ESL-1.0` text, and pricing: [enscrive.io/license](https://enscrive.io/license) and [enscrive.io/pricing](https://enscrive.io/pricing).
 
 ### Signed artifacts for self-managed init
 
