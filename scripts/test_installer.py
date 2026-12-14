@@ -695,6 +695,29 @@ class InstallerChannelTests(unittest.TestCase):
         self.assertIn('"/stage/install.sh"', manifest_text)
         self.assertIn('"/install.sh" "/install"', manifest_text)
 
+        # ENS-6527 / enscrive-cli#124: namespaced enscrive-SHA256SUMS is
+        # authoritative so same-minute fleet releases cannot collide on the
+        # shared bare SHA256SUMS S3 key.
+        agg_m = re.search(r"(?m)^  aggregate:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", release_text, re.DOTALL)
+        self.assertIsNotNone(agg_m, "aggregate job missing from release.yml")
+        agg_job = agg_m.group(1)
+        self.assertIn(
+            'put_or_verify_existing "releases/${CHANNEL}/${REF_NAME}/${BINARY_NAME}-SHA256SUMS" "dist/${BINARY_NAME}-SHA256SUMS"',
+            agg_job,
+        )
+        self.assertIn(
+            'put_compat_copy "releases/${CHANNEL}/${REF_NAME}/SHA256SUMS" "dist/SHA256SUMS"',
+            agg_job,
+        )
+        self.assertIn("/enscrive-SHA256SUMS", agg_job)
+
+        sign_m = re.search(r"(?m)^  sign:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", release_text, re.DOTALL)
+        self.assertIsNotNone(sign_m, "sign job missing from release.yml")
+        sign_job = sign_m.group(1)
+        self.assertIn('NS_KEY="releases/${CHANNEL}/${REF_NAME}/${BINARY_NAME}-SHA256SUMS"', sign_job)
+        self.assertIn('put_bundle_or_verify_existing "${NS_KEY}.bundle" "${NS_LOCAL}.bundle" "${NS_LOCAL}"', sign_job)
+        self.assertIn('put_bundle_or_verify_existing "${BARE_KEY}.bundle" "${BARE_LOCAL}.bundle" "${BARE_LOCAL}" warning', sign_job)
+
 
 def _make_suite_manifest(entries: dict[str, tuple[str, str, int]], *, indent: int | None = None) -> bytes:
     binaries = {}

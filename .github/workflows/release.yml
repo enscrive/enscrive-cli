@@ -7,10 +7,23 @@ name: release
 # without this, one run's publish could upload the binary while a second
 # run's aggregate/sign reads and signs it, mixing generations. Every
 # versioned-artifact S3 write (publish's binary/sidecar upload, aggregate's
-# SHA256SUMS upload, sign's bundle uploads) uses conditional create
+# namespaced SHA256SUMS upload, sign's bundle uploads) uses conditional create
 # (`--if-none-match`) and only accepts an existing object if it
 # independently verifies against this run's own digest/identity, so even a
-# legitimate retry cannot silently clobber or mix generations. `publish`
+# legitimate retry cannot silently clobber or mix generations.
+#
+# ENS-6527 namespaced SHA256SUMS (fixes enscrive-cli#124): multiple fleet repos
+# share `s3://enscrive-install-artifacts-dev/releases/dev/<TAG>/` and tag-on-merge
+# names tags by UTC minute (`vYYYYMMDD-HHMM`), so a same-minute merge in another
+# repo (e.g. enscrive-docs) can already own the bare `releases/dev/<TAG>/SHA256SUMS`
+# key. This repo's authoritative, put-or-verify, signed manifest is therefore the
+# namespaced `releases/dev/<TAG>/enscrive-SHA256SUMS` key (matching the fleet
+# pattern in enscrive-metering-sentinel and enscrive-deploy). The bare
+# `releases/dev/<TAG>/SHA256SUMS` key is written only as a best-effort
+# compatibility copy (conditional create, never overwritten, signed only when
+# it holds this run's exact bytes, logging `::warning::` on conflict or error).
+#
+# `publish`
 # verifies, before configuring AWS credentials, that the tagged commit
 # (GITHUB_SHA) is protected main's head or an ancestor of it (GitHub
 # compare API), so a tag push cannot release a commit that never reached
@@ -384,9 +397,10 @@ jobs:
     # also creates the GitHub Release (softprops/action-gh-release), which
     # needs contents: write on this job's token. It is the only job in this
     # workflow with a broader-than-id-token/contents:read permission set.
-    # It never executes build's output: it writes SHA256SUMS from publish's
-    # verified digests and re-downloads the build artifact only to attach it
-    # to the GitHub Release as a file.
+    # It never executes build's output: it writes namespaced enscrive-SHA256SUMS
+    # (authoritative) and bare SHA256SUMS (compat copy) from publish's verified
+    # digests and re-downloads the build artifact only to attach it to the
+    # GitHub Release as a file.
     permissions:
       id-token: write   # OIDC for the SHA256SUMS upload and CloudFront invalidation
       contents: write   # softprops/action-gh-release needs this to create the release
@@ -450,8 +464,13 @@ jobs:
           # Lines come directly from publish's verified output, not from
           # re-hashing the re-downloaded artifact.
           printf '%s\n' "${LINES[@]}" > dist/SHA256SUMS
-          echo "Assembled SHA256SUMS:"
-          cat dist/SHA256SUMS
+          # ENS-6527: the namespaced name (`${BINARY_NAME}-SHA256SUMS`) is this
+          # repo's authoritative manifest (identical bytes); the bare `SHA256SUMS`
+          # key is only a compatibility copy other fleet repos also write on
+          # same-minute tags.
+          cp dist/SHA256SUMS "dist/${BINARY_NAME}-SHA256SUMS"
+          echo "Assembled ${BINARY_NAME}-SHA256SUMS:"
+          cat "dist/${BINARY_NAME}-SHA256SUMS"
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
@@ -459,7 +478,7 @@ jobs:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Upload SHA256SUMS to S3
+      - name: Upload SHA256SUMS (namespaced + bare compat) to S3
         shell: bash
         run: |
           set -euo pipefail
@@ -472,34 +491,78 @@ jobs:
           # independently assembled SHA256SUMS; otherwise this tag is
           # genuinely contested and the run fails rather than silently
           # mixing generations across runs.
-          KEY="releases/${CHANNEL}/${REF_NAME}/SHA256SUMS"
-          BODY="dist/SHA256SUMS"
-          EXPECTED_HASH="$(sha256sum "${BODY}" | cut -d' ' -f1)"
-          ERR="$(mktemp)"
-          if aws s3api put-object --bucket "${S3_BUCKET}" --key "${KEY}" \
-              --body "${BODY}" --if-none-match '*' \
-              --cache-control "public, max-age=31536000, immutable" \
-              >/dev/null 2>"${ERR}"; then
-            rm -f "${ERR}"
-            echo "Published ${KEY}."
-          elif grep -qi 'PreconditionFailed' "${ERR}"; then
-            rm -f "${ERR}"
-            echo "::warning::${KEY} already exists -- verifying it matches this run's assembled SHA256SUMS"
-            TMP="$(mktemp)"
-            aws s3 cp "s3://${S3_BUCKET}/${KEY}" "${TMP}" --only-show-errors
-            ACTUAL_HASH="$(sha256sum "${TMP}" | cut -d' ' -f1)"
-            rm -f "${TMP}"
-            if [ "${ACTUAL_HASH}" != "${EXPECTED_HASH}" ]; then
-              echo "::error::${KEY} already exists with a DIFFERENT digest (expected ${EXPECTED_HASH}, got ${ACTUAL_HASH}) -- this tag is unusable; use a fresh one" >&2
-              exit 1
+          put_or_verify_existing() {
+            local key="$1" body="$2" err tmp actual expected
+            expected="$(sha256sum "${body}" | cut -d' ' -f1)"
+            err="$(mktemp)"
+            if aws s3api put-object --bucket "${S3_BUCKET}" --key "${key}" \
+                --body "${body}" --if-none-match '*' \
+                --cache-control "public, max-age=31536000, immutable" \
+                >/dev/null 2>"${err}"; then
+              rm -f "${err}"
+              echo "Published ${key}."
+              return 0
             fi
-            echo "${KEY} already published with the expected digest; continuing."
-          else
-            echo "::error::failed to publish ${KEY}" >&2
-            cat "${ERR}" >&2
-            rm -f "${ERR}"
-            exit 1
-          fi
+            if grep -qi 'PreconditionFailed' "${err}"; then
+              rm -f "${err}"
+              echo "::warning::${key} already exists -- verifying it matches this run's assembled SHA256SUMS"
+              tmp="$(mktemp)"
+              aws s3 cp "s3://${S3_BUCKET}/${key}" "${tmp}" --only-show-errors
+              actual="$(sha256sum "${tmp}" | cut -d' ' -f1)"
+              rm -f "${tmp}"
+              if [ "${actual}" != "${expected}" ]; then
+                echo "::error::${key} already exists with a DIFFERENT digest (expected ${expected}, got ${actual}) -- this tag is unusable; use a fresh one" >&2
+                return 1
+              fi
+              echo "${key} already published with the expected digest; continuing."
+              return 0
+            fi
+            echo "::error::failed to publish ${key}" >&2
+            cat "${err}" >&2
+            rm -f "${err}"
+            return 1
+          }
+
+          # ENS-6527: the bare key is only a compatibility copy. Other fleet
+          # repos write the same `releases/dev/<TAG>/SHA256SUMS` key, and
+          # tag-on-merge names tags by UTC minute, so a same-minute release
+          # elsewhere (e.g. enscrive-docs in enscrive-cli#124) can already own
+          # it. Conditional create, never overwrite, and never fail the release
+          # over it: this repo's authoritative, signed manifest is the
+          # namespaced key above.
+          put_compat_copy() {
+            local key="$1" body="$2" err tmp expected
+            expected="$(sha256sum "${body}" | cut -d' ' -f1)"
+            err="$(mktemp)"
+            if aws s3api put-object --bucket "${S3_BUCKET}" --key "${key}" \
+                --body "${body}" --if-none-match '*' \
+                --cache-control "public, max-age=31536000, immutable" \
+                >/dev/null 2>"${err}"; then
+              rm -f "${err}"
+              echo "Published compatibility copy ${key}."
+              return 0
+            fi
+            if grep -qi 'PreconditionFailed' "${err}"; then
+              rm -f "${err}"
+              tmp="$(mktemp)"
+              if aws s3 cp "s3://${S3_BUCKET}/${key}" "${tmp}" --only-show-errors \
+                  && [ "$(sha256sum "${tmp}" | cut -d' ' -f1)" = "${expected}" ]; then
+                echo "${key} already holds this run's SHA256SUMS; continuing."
+              else
+                echo "::warning::${key} already exists with different bytes (another repository released tag ${REF_NAME}); left untouched. The authoritative, signed manifest is ${BINARY_NAME}-SHA256SUMS."
+              fi
+              rm -f "${tmp}"
+              return 0
+            fi
+            echo "::warning::could not write compatibility copy ${key}; continuing. The authoritative, signed manifest is ${BINARY_NAME}-SHA256SUMS."
+            cat "${err}" >&2
+            rm -f "${err}"
+            return 0
+          }
+
+          # Authoritative, namespaced manifest: sign verifies and signs this one.
+          put_or_verify_existing "releases/${CHANNEL}/${REF_NAME}/${BINARY_NAME}-SHA256SUMS" "dist/${BINARY_NAME}-SHA256SUMS"
+          put_compat_copy "releases/${CHANNEL}/${REF_NAME}/SHA256SUMS" "dist/SHA256SUMS"
 
       - name: Invalidate CloudFront
         shell: bash
@@ -531,7 +594,7 @@ jobs:
           body: |
             ## Verification
 
-            Checksums: `curl -fsSL https://developer.enscrive.io/releases/dev/${{ needs.publish.outputs.ref_name }}/SHA256SUMS | sha256sum -c --ignore-missing`
+            Checksums: `curl -fsSL https://developer.enscrive.io/releases/dev/${{ needs.publish.outputs.ref_name }}/enscrive-SHA256SUMS | sha256sum -c --ignore-missing`
 
             Signatures: `cosign verify-blob --bundle <artifact>.bundle --certificate-identity-regexp '^https://github\.com/enscrive/enscrive-cli/\.github/workflows/release\.yml@refs/tags/${{ needs.publish.outputs.ref_name }}$' --certificate-oidc-issuer https://token.actions.githubusercontent.com <artifact>`
           files: |
@@ -540,8 +603,10 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # ENS-82 / CLI-REL-011 — cosign keyless signing.
-  # Signs the per-platform binary and bare SHA256SUMS after re-verifying both
-  # against publish's verified digest output. Bundles are uploaded to S3.
+  # Signs the per-platform binary and namespaced enscrive-SHA256SUMS (plus the
+  # bare SHA256SUMS compatibility copy when it holds this run's exact bytes)
+  # after re-verifying against publish's verified digest output. Bundles are
+  # uploaded to S3.
   # ---------------------------------------------------------------------------
   sign:
     name: cosign keyless signing
@@ -666,8 +731,10 @@ jobs:
           # published; on a verified conflict this moves the EXISTING
           # bundle into place instead of discarding it, so the local file
           # matches what S3 actually serves.
+          # An optional 4th argument sets the annotation level for a refusal
+          # ("warning" for the bare compatibility bundle; default "error").
           put_bundle_or_verify_existing() {
-            local key="$1" bundle_path="$2" original_path="$3" err tmp
+            local key="$1" bundle_path="$2" original_path="$3" level="${4:-error}" err tmp
             err="$(mktemp)"
             if aws s3api put-object --bucket "${S3_BUCKET}" --key "${key}" \
                 --body "${bundle_path}" --if-none-match '*' \
@@ -688,14 +755,18 @@ jobs:
                   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
                   "${original_path}"; then
                 rm -f "${tmp}"
-                echo "::error::${key} already exists but does not verify against the pinned identity -- this tag is unusable; use a fresh one" >&2
+                if [ "${level}" = "error" ]; then
+                  echo "::error::${key} already exists but does not verify against the pinned identity -- this tag is unusable; use a fresh one" >&2
+                else
+                  echo "::${level}::${key} already exists but does not verify against the pinned identity; left untouched" >&2
+                fi
                 return 1
               fi
               mv "${tmp}" "${bundle_path}"
               echo "${key} already published and verifies; using the existing bundle."
               return 0
             fi
-            echo "::error::failed to publish ${key}" >&2
+            echo "::${level}::failed to publish ${key}" >&2
             cat "${err}" >&2
             rm -f "${err}"
             return 1
@@ -736,22 +807,49 @@ jobs:
             "${BINARY_LOCAL}"
           put_bundle_or_verify_existing "${BINARY_KEY}.bundle" "${BINARY_LOCAL}.bundle" "${BINARY_LOCAL}"
 
-          SUMS_KEY="releases/${CHANNEL}/${REF_NAME}/SHA256SUMS"
-          SUMS_LOCAL="${WORK_DIR}/SHA256SUMS"
-          echo "Downloading s3://${S3_BUCKET}/${SUMS_KEY} ..."
-          aws s3 cp "s3://${S3_BUCKET}/${SUMS_KEY}" "${SUMS_LOCAL}"
-          cmp -s <(printf '%s\n' "${LINES[@]}") "${SUMS_LOCAL}" || fail "downloaded SHA256SUMS differs from the lines publish verified"
+          # Namespaced SHA256SUMS: this repo's authoritative manifest (ENS-6527).
+          # Verified against the same lines publish checked, then signed and
+          # self-verified; any mismatch or refusal here fails the release.
+          NS_KEY="releases/${CHANNEL}/${REF_NAME}/${BINARY_NAME}-SHA256SUMS"
+          NS_LOCAL="${WORK_DIR}/${BINARY_NAME}-SHA256SUMS"
+          echo "Downloading s3://${S3_BUCKET}/${NS_KEY} ..."
+          aws s3 cp "s3://${S3_BUCKET}/${NS_KEY}" "${NS_LOCAL}"
+          cmp -s <(printf '%s\n' "${LINES[@]}") "${NS_LOCAL}" || fail "downloaded ${NS_KEY} differs from the lines publish verified"
 
           cosign sign-blob \
             --yes \
-            --bundle "${SUMS_LOCAL}.bundle" \
-            "${SUMS_LOCAL}"
+            --bundle "${NS_LOCAL}.bundle" \
+            "${NS_LOCAL}"
           cosign verify-blob \
-            --bundle "${SUMS_LOCAL}.bundle" \
+            --bundle "${NS_LOCAL}.bundle" \
             --certificate-identity-regexp "^https://github\.com/enscrive/enscrive-cli/\.github/workflows/release\.yml@refs/tags/${REF_NAME}\$" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "${SUMS_LOCAL}"
-          put_bundle_or_verify_existing "${SUMS_KEY}.bundle" "${SUMS_LOCAL}.bundle" "${SUMS_LOCAL}"
+            "${NS_LOCAL}"
+          put_bundle_or_verify_existing "${NS_KEY}.bundle" "${NS_LOCAL}.bundle" "${NS_LOCAL}"
+
+          # Bare SHA256SUMS: compatibility copy only (ENS-6527). Another fleet
+          # repo releasing in the same UTC minute may own the bare key, so it is
+          # signed only when it holds exactly this run's verified lines, and
+          # nothing about it fails the release.
+          BARE_KEY="releases/${CHANNEL}/${REF_NAME}/SHA256SUMS"
+          BARE_LOCAL="${WORK_DIR}/SHA256SUMS"
+          if aws s3 cp "s3://${S3_BUCKET}/${BARE_KEY}" "${BARE_LOCAL}" --only-show-errors \
+              && cmp -s <(printf '%s\n' "${LINES[@]}") "${BARE_LOCAL}"; then
+            echo "Signing compatibility SHA256SUMS ..."
+            if cosign sign-blob --yes --bundle "${BARE_LOCAL}.bundle" "${BARE_LOCAL}" \
+                && cosign verify-blob \
+                  --bundle "${BARE_LOCAL}.bundle" \
+                  --certificate-identity-regexp "^https://github\.com/enscrive/enscrive-cli/\.github/workflows/release\.yml@refs/tags/${REF_NAME}\$" \
+                  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                  "${BARE_LOCAL}"; then
+              put_bundle_or_verify_existing "${BARE_KEY}.bundle" "${BARE_LOCAL}.bundle" "${BARE_LOCAL}" warning \
+                || echo "::warning::compatibility bundle ${BARE_KEY}.bundle not published; ${NS_KEY}.bundle is authoritative"
+            else
+              echo "::warning::could not sign or verify compatibility copy ${BARE_KEY}; ${NS_KEY}.bundle is authoritative"
+            fi
+          else
+            echo "::warning::${BARE_KEY} is absent or holds another repository's bytes; not signing it. ${NS_KEY}.bundle is authoritative."
+          fi
 
   # ---------------------------------------------------------------------------
   # Publish the DEV channel installer ONLY (`/dev/install.sh`).
