@@ -1013,11 +1013,17 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
         local_auth::path_text(p)?;
     }
     local_auth::stopped(&log_dir)?;
-    let executable = local_auth::Executable::resolve(opts.esm_bin.as_deref(), env::var_os("PATH"))?;
-    let prepared = Prepared::load(executable, &runtime_dir, chrono::Utc::now())?;
+    let mut executable =
+        local_auth::Executable::resolve(opts.esm_bin.as_deref(), env::var_os("PATH"))?;
     let mut opts = opts;
-    prepared.executable().verify()?;
-    opts.esm_bin = Some(prepared.executable().text().to_owned());
+    opts.esm_bin = executable.as_ref().map(|e| e.text().to_owned());
+    // A profile that already ran here has an authority, or lost it: never make a second one.
+    let first_run = existing_local.is_none() && local_auth::untouched(&runtime_dir)?;
+    // What exists is checked before anything is written or fetched.
+    let checked = match executable.take_if(|_| !first_run) {
+        Some(esm) => Some(Prepared::load(esm, &runtime_dir, chrono::Utc::now())?),
+        None => None,
+    };
     let data_dir = runtime_dir.join("data");
     let infra_dir = runtime_dir.join("infra");
     let infra_env_path = config_dir.join("infra.env");
@@ -1076,6 +1082,21 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
     let providers = resolve_local_provider_config(existing_local.as_ref(), &opts)?;
 
     let binaries = resolve_self_managed_binaries(&home, &opts, &policy).await?;
+    let prepared = match checked {
+        Some(prepared) => prepared,
+        None => {
+            // No `esm` on this machine: the one from the signed release set, verified above.
+            let esm = match executable {
+                Some(esm) => esm,
+                None => local_auth::Executable::at(Path::new(&binaries.esm))?,
+            };
+            if first_run {
+                Prepared::create(esm, &runtime_dir, chrono::Utc::now())?
+            } else {
+                Prepared::load(esm, &runtime_dir, chrono::Utc::now())?
+            }
+        }
+    };
     prepared.executable().verify()?;
 
     let lab_secret = read_env_value(&observe_env_path, "LAB_SERVICE_SECRET")
@@ -1301,6 +1322,7 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
         "artifact_provenance": local.binaries.provenance,
         "docs_endpoint": format!("http://127.0.0.1:{}/docs", local.ports.docs),
         "provider_configured": provider_configured_json(&local.providers),
+        "local_credentials": if first_run { "created" } else { "existing" },
         "login": {
             "url": format!("http://127.0.0.1:{}/auth/login", local.ports.developer),
             "username": local.keycloak.developer_username,
