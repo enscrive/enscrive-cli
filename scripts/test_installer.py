@@ -163,6 +163,71 @@ class LocalModeInstallerTests(unittest.TestCase):
             check=False,
         )
 
+    def _github_serves(self, cosign: bytes | None) -> None:
+        """The installer's curl gets `cosign` from GitHub, or a failed download for None.
+        Every other URL goes to the real curl."""
+        bin_dir = Path(_make_clean_bin_dir(self.tmp, cosign_exit=None))
+        served = self.tmp / "served-cosign"
+        served.unlink(missing_ok=True)
+        if cosign is not None:
+            served.write_bytes(cosign)
+        stub = bin_dir / "curl"
+        stub.unlink()
+        stub.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in *//github.com/sigstore/*) for o; do :; done; exec cp "{served}" "$o";; esac\n'
+            f'exec {shutil.which("curl")} "$@"\n'
+        )
+        stub.chmod(0o755)
+
+    def test_missing_cosign_is_fetched_pinned_and_installed(self):
+        routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
+        httpd, _hits = _start_fixture_server(routes)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        routes["/enscrive"] = (200, self.fixture_binary, {})
+        routes["/enscrive.bundle"] = (200, b"{}", {})
+        routes["/latest.json"] = (
+            200, _make_manifest(f"{base}/enscrive", self.fixture_sha, len(self.fixture_binary)), {})
+        script = INSTALL_SH.read_text()
+        pin = "ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
+        self.assertEqual(script.count(pin), 1)
+
+        def install(name: str, cosign: bytes, pinned: bytes | None):
+            """`pinned`: the bytes whose checksum the script carries; None keeps the real pin."""
+            self._github_serves(cosign)
+            sh = self.tmp / f"{name}.sh"
+            sh.write_text(script if pinned is None else script.replace(pin, _sha256_bytes(pinned)))
+            prefix = self.tmp / name
+            proc = subprocess.run(
+                ["sh", str(sh), f"--target={TEST_TARGET}", f"--prefix={prefix}",
+                 f"--manifest-url={base}/latest.json"],
+                env={"PATH": str(self.tmp / "bin"), "HOME": str(self.tmp / "home"), "LC_ALL": "C"},
+                capture_output=True, text=True, timeout=30, check=False)
+            return proc, prefix
+
+        good = b"#!/bin/sh\necho fetched cosign ran\nexit 0\n"
+        proc, prefix = install("good", good, good)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("fetched cosign ran", proc.stdout)
+        self.assertEqual((prefix / "cosign").read_bytes(), good)
+        self.assertTrue((prefix / "enscrive").exists())
+
+        # Other bytes than the pinned ones are never run and nothing is installed.
+        proc, prefix = install("wrong-bytes", good, None)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("does not match its pinned SHA256", proc.stderr)
+        self.assertNotIn("fetched cosign ran", proc.stdout + proc.stderr)
+        self.assertFalse(prefix.exists())
+
+        # The fetched one verifies for real: its refusal stops the install.
+        bad = b"#!/bin/sh\nexit 1\n"
+        proc, prefix = install("refuses", bad, bad)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("cosign bundle verification FAILED", proc.stderr)
+        self.assertFalse(prefix.exists())
+
     def test_local_succeeds_with_127_0_0_1_unsigned_binary_and_valid_sha256(self):
         routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
         httpd, hits = _start_fixture_server(routes)
@@ -436,7 +501,8 @@ class LocalModeInstallerTests(unittest.TestCase):
             {"Content-Type": "application/json"},
         )
 
-        # Case 1: missing cosign -> hard fail.
+        # Case 1: missing cosign, and none can be fetched -> hard fail.
+        self._github_serves(None)
         prefix1 = self.tmp / "prefix-no-cosign"
         proc1 = self._run_installer(
             [
