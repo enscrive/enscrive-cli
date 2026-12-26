@@ -55,8 +55,9 @@
 # Fulcio/Rekor is live platform-wide; every release publishes a .bundle).
 # install.enscrive.io has no WAF (see above) — verification is the only
 # thing standing between a tampered/unsigned binary and an unattended
-# `curl | sh`. Missing cosign, a missing bundle, or a failed verification
-# now HARD-FAILS the install. `--local` skips cosign ONLY for strict
+# `curl | sh`. Where cosign is missing, a pinned release is fetched on Linux
+# x86_64; without a usable cosign, with a missing bundle, or after a failed
+# verification the install HARD-FAILS. `--local` skips cosign ONLY for strict
 # localhost URLs (still enforcing SHA-256); `--insecure` is the sole general
 # bypass.
 #
@@ -119,9 +120,10 @@ Options:
   --insecure            Skip cosign bundle verification (DANGEROUS, ENS-82/ENS-1014)
   --help                Show this message
 
-cosign bundle verification is mandatory by default. Missing cosign, a
-missing/undownloadable .bundle, or a failed verification will abort the
-install with a non-zero exit code. For local development against a localhost
+cosign bundle verification is mandatory by default. If cosign is not installed,
+a pinned release is fetched on Linux x86_64 and installed next to enscrive.
+Without a usable cosign, a missing/undownloadable .bundle, or a failed
+verification will abort the install with a non-zero exit code. For local development against a localhost
 manifest server, pass --local with --manifest-url=http://127.0.0.1:<port>/...
 (SHA-256 is still enforced). Pass --insecure only if you explicitly accept
 the risk of installing an unverified remote binary.
@@ -466,6 +468,36 @@ cosign_identity_for_binary() {
 }
 
 # ---------------------------------------------------------------------------
+# cosign itself. A machine that has one keeps it. On Linux x86_64 without one,
+# the release below is fetched and used only if its bytes match this checksum:
+# the pin comes with this script, not from the server that serves the file. It is
+# installed next to enscrive, because `enscrive init` verifies with it too.
+# Anywhere else, or if the download fails, the install stops as before.
+# ---------------------------------------------------------------------------
+COSIGN="cosign"
+COSIGN_FETCHED=0
+COSIGN_VERSION="v3.1.1"
+COSIGN_SHA256="ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
+
+fetch_cosign_if_missing() {
+    if command -v "$COSIGN" >/dev/null 2>&1; then
+        return 0
+    fi
+    [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || return 1
+    echo "cosign is not installed; fetching cosign $COSIGN_VERSION to verify signatures ..."
+    curl -fsSL --proto '=https' --retry 2 --max-time 300 \
+        "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64" \
+        -o "$TMPDIR_WORK/cosign" || return 1
+    if [ "$(sha256_file "$TMPDIR_WORK/cosign")" != "$COSIGN_SHA256" ]; then
+        echo "error: the downloaded cosign $COSIGN_VERSION does not match its pinned SHA256; it was not run." >&2
+        exit 1
+    fi
+    chmod 0755 "$TMPDIR_WORK/cosign"
+    COSIGN="$TMPDIR_WORK/cosign"
+    COSIGN_FETCHED=1
+}
+
+# ---------------------------------------------------------------------------
 # Stage, SHA-256 verify, and cosign-verify a single binary into TMPDIR_WORK.
 # Fails closed (exits 1) before anything is copied to PREFIX.
 # ---------------------------------------------------------------------------
@@ -538,7 +570,7 @@ stage_and_verify_binary() {
     elif [ "$LOCAL" -eq 1 ]; then
         echo "NOTE: --local mode active for localhost manifest ($MANIFEST_URL); skipping cosign verification for $_bin (SHA256 verified)." >&2
     else
-        if ! command -v cosign >/dev/null 2>&1; then
+        if ! fetch_cosign_if_missing; then
             echo "" >&2
             echo "error: cosign is required to verify this binary's signature but was not found on PATH." >&2
             echo "" >&2
@@ -574,7 +606,7 @@ stage_and_verify_binary() {
         fi
 
         echo "Verifying cosign bundle ($_bin) ..."
-        if ! cosign verify-blob \
+        if ! "$COSIGN" verify-blob \
             --bundle "$_bundle_tmp" \
             --certificate-identity-regexp "$_bin_identity" \
             --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
@@ -717,6 +749,9 @@ fi
 # ---------------------------------------------------------------------------
 mkdir -p "$PREFIX"
 echo ""
+if [ "$COSIGN_FETCHED" -eq 1 ]; then
+    STAGED_BINARIES="$STAGED_BINARIES cosign"
+fi
 for _inst_bin in $STAGED_BINARIES; do
     _install_path="$PREFIX/$_inst_bin"
     cp "$TMPDIR_WORK/$_inst_bin" "$_install_path"

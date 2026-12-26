@@ -44,6 +44,97 @@ async fn ens5903_missing_gate_is_read_only() {
         "SYNTHETIC_PRIVATE_PROFILE='"
     );
 }
+/// An empty machine: no `esm` on PATH and none named. PATH is restored on drop.
+struct EmptyPath(Option<std::ffi::OsString>);
+impl EmptyPath {
+    fn new(dir: &Path) -> Self {
+        let old = env::var_os("PATH");
+        unsafe { env::set_var("PATH", dir) };
+        Self(old)
+    }
+}
+impl Drop for EmptyPath {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(p) => unsafe { env::set_var("PATH", p) },
+            None => unsafe { env::remove_var("PATH") },
+        }
+    }
+}
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn quickstart_without_esm_goes_to_the_signed_release_set() {
+    let _guard = crate::test_support::lock_env();
+    let t = TempDir::new().unwrap();
+    let _path = EmptyPath::new(t.path());
+    unsafe {
+        env::set_var("XDG_CONFIG_HOME", t.path().join("config"));
+        env::set_var("XDG_DATA_HOME", t.path().join("data"));
+    }
+    let mut o = opts();
+    o.esm_bin = None;
+    o.openai_api_key = Some("synthetic-provider".into());
+    // No verifier and no network here: the release set refuses. It must be the one asked.
+    let err = init_self_managed(o).await.unwrap_err();
+    assert!(err.starts_with("artifact trust: "), "{err}");
+    let runtime = cli_home().unwrap().data_root.join("runtime/local");
+    assert!(local_auth::untouched(&runtime).unwrap());
+}
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn quickstart_init_works_on_an_empty_machine_and_again() {
+    let _guard = crate::test_support::lock_env();
+    let t = TempDir::new().unwrap();
+    unsafe {
+        env::set_var("XDG_CONFIG_HOME", t.path().join("config"));
+        env::set_var("XDG_DATA_HOME", t.path().join("data"));
+    }
+    let mut o = opts();
+    o.manifest_url = None;
+    o.openai_api_key = Some("synthetic-provider".into());
+    for (bin, name) in [
+        (&mut o.developer_bin, "developer"),
+        (&mut o.observe_bin, "observe"),
+        (&mut o.embed_bin, "embed"),
+        (&mut o.docs_bin, "docs"),
+    ] {
+        *bin = Some(format!("/synthetic/{name}"));
+    }
+    let esm = local_auth::fixtures::storing_esm(&t.path().join("bin"), "");
+    o.esm_bin = Some(esm.to_str().unwrap().into());
+    let first = init_self_managed(o.clone()).await.unwrap();
+    assert_eq!(first["local_credentials"], "created");
+    let runtime = cli_home().unwrap().data_root.join("runtime/local");
+    let master = fs::read_to_string(runtime.join(".esm-master-key")).unwrap();
+    let keys = Prepared::load(
+        local_auth::Executable::at(&esm).unwrap(),
+        &runtime,
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let mut env_doc = EnvDocument::parse("").unwrap();
+    keys.observe().refresh(&mut env_doc);
+    let shown = first.to_string();
+    assert!(!shown.contains(master.trim()));
+    for (name, value) in env_doc.entries() {
+        assert!(
+            value.len() < 64 || !shown.contains(&value),
+            "{name} was shown"
+        );
+    }
+    let second = init_self_managed(o.clone()).await.unwrap();
+    assert_eq!(second["local_credentials"], "existing");
+    assert_eq!(
+        fs::read_to_string(runtime.join(".esm-master-key")).unwrap(),
+        master
+    );
+    // A profile that ran here and lost its authority is refused, not given a new one.
+    fs::remove_file(runtime.join(".esm-master-key")).unwrap();
+    fs::remove_dir_all(runtime.join("secrets")).unwrap();
+    let err = init_self_managed(o).await.unwrap_err();
+    assert!(err.contains("prepare existing file"), "{err}");
+    assert!(local_auth::untouched(&runtime).unwrap());
+}
 #[tokio::test]
 async fn ens5903_setter_and_repair_protected_namespace() {
     let t = TempDir::new().unwrap();

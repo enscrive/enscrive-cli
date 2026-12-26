@@ -1,4 +1,6 @@
-//! ENS5903: prepared local ESM authority. No key generation or ambient fallback.
+//! ENS5903: prepared local ESM authority. No ambient fallback and no repair: what exists is
+//! validated and never replaced. Only a runtime that holds no part of an authority gets a
+//! new one, once, from `Prepared::create` (the first `init` on a machine).
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -95,25 +97,28 @@ pub(super) struct Executable {
     identity: Identity,
 }
 impl Executable {
-    pub(super) fn resolve(explicit: Option<&str>, path: Option<OsString>) -> Result<Self, String> {
+    /// The operator's `esm`, or the one on PATH. `None` when there is neither: the caller then
+    /// uses the one from the signed release set.
+    pub(super) fn resolve(
+        explicit: Option<&str>,
+        path: Option<OsString>,
+    ) -> Result<Option<Self>, String> {
         if let Some(s) = explicit {
-            return Self::at(Path::new(s));
+            return Self::at(Path::new(s)).map(Some);
         }
-        let paths = path.ok_or_else(|| {
-            error("ESM missing: install esm or supply --esm-bin with an absolute executable path")
-        })?;
+        let Some(paths) = path else {
+            return Ok(None);
+        };
         for dir in std::env::split_paths(&paths) {
             path_text(&dir)?;
             let p = dir.join("esm");
             match fs::symlink_metadata(&p) {
-                Ok(_) => return Self::at(&p),
+                Ok(_) => return Self::at(&p).map(Some),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err(error("ESM discovery unavailable")),
             }
         }
-        Err(error(
-            "ESM missing: install esm or supply --esm-bin with an absolute executable path",
-        ))
+        Ok(None)
     }
     pub(super) fn at(p: &Path) -> Result<Self, String> {
         path_text(p)?;
@@ -188,7 +193,107 @@ impl std::fmt::Debug for Prepared {
         f.write_str("Prepared([REDACTED])")
     }
 }
+fn master_path(runtime: &Path) -> PathBuf {
+    runtime.join(".esm-master-key")
+}
+fn vault_paths(runtime: &Path) -> [PathBuf; 3] {
+    SERVICES.map(|s| runtime.join("secrets").join(s).join(".esm/secrets.esm"))
+}
+/// True only when the key file and all three vaults are absent. If one of them exists,
+/// `Prepared::load` decides, and names what is missing.
+pub(super) fn untouched(runtime: &Path) -> Result<bool, String> {
+    path_text(runtime)?;
+    for p in std::iter::once(master_path(runtime)).chain(vault_paths(runtime)) {
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(error("prepared input unavailable")),
+            Ok(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+/// Removes the unfinished authority, whatever ends `Prepared::create`.
+struct Staging(PathBuf);
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn random_key() -> String {
+    format!(
+        "{:032x}{:032x}",
+        rand::random::<u128>(),
+        rand::random::<u128>()
+    )
+}
 impl Prepared {
+    /// Makes this machine's first authority: a random key file and the three vaults with one
+    /// random credential per role. It is built aside and checked like an operator's own before
+    /// it is moved into place, so a failure leaves nothing behind.
+    pub(super) fn create(
+        executable: Executable,
+        runtime: &Path,
+        now: DateTime<Utc>,
+    ) -> Result<Self, String> {
+        if !untouched(runtime)? {
+            return Err(error("an authority exists; it is never replaced"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        protected_dir(runtime)?;
+        let staging = Staging(runtime.join(format!(".prepare-{:016x}", rand::random::<u64>())));
+        protected_dir(&staging.0)?;
+        let master = master_path(&staging.0);
+        protected_write(&master, &format!("{}\n", random_key()))?;
+        let [developer, embed, sentinel] = [random_key(), random_key(), random_key()];
+        let contents = [
+            vec![(NAMES[1], &developer)],
+            vec![
+                (NAMES[1], &developer),
+                (NAMES[2], &embed),
+                (NAMES[3], &sentinel),
+            ],
+            vec![(NAMES[2], &embed)],
+        ];
+        for ((service, vault), values) in SERVICES.iter().zip(vault_paths(&staging.0)).zip(contents)
+        {
+            let cwd = staging.0.join("secrets").join(service);
+            protected_dir(&cwd)?;
+            let run = |tail: &[&str]| {
+                executable.verify()?;
+                let mut args = vec![
+                    "--vault-path",
+                    path_text(&vault)?,
+                    "--key-file",
+                    path_text(&master)?,
+                    "--no-keyring",
+                ];
+                args.extend_from_slice(tail);
+                process::capture(&executable.path, &cwd, &args, 8192, deadline)
+            };
+            run(&["init"])?;
+            for (name, value) in values {
+                run(&["set", name, value])?;
+            }
+            protected_dir(&cwd.join(".esm"))?;
+            #[cfg(unix)]
+            fs::set_permissions(&vault, fs::Permissions::from_mode(0o600))
+                .map_err(|_| error("protect vault failed"))?;
+        }
+        let prepared = Self::load(executable, &staging.0, now)?;
+        // The vaults go first and the key last. Neither step replaces anything: a rename
+        // refuses a directory with content, and a link refuses an existing file.
+        let secrets = runtime.join("secrets");
+        fs::rename(staging.0.join("secrets"), &secrets)
+            .map_err(|_| error("vault publication failed"))?;
+        if fs::hard_link(&master, master_path(runtime)).is_err() {
+            let _ = fs::rename(&secrets, staging.0.join("secrets"));
+            return Err(error("key file publication failed"));
+        }
+        fs::File::open(runtime)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| error("directory sync failed"))?;
+        Ok(prepared)
+    }
     pub(super) fn executable(&self) -> &Executable {
         &self.executable
     }
@@ -208,8 +313,8 @@ impl Prepared {
     ) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_secs(180);
         path_text(runtime)?;
-        let master = runtime.join(".esm-master-key");
-        let vaults = SERVICES.map(|s| runtime.join("secrets").join(s).join(".esm/secrets.esm"));
+        let master = master_path(runtime);
+        let vaults = vault_paths(runtime);
         for p in std::iter::once(&master).chain(vaults.iter()) {
             path_text(p)?;
             match fs::symlink_metadata(p) {
@@ -598,6 +703,42 @@ pub(super) mod fixtures {
             1024 * 1024,
             Instant::now() + Duration::from_secs(20),
         )
+    }
+    /// An `esm` that keeps what it is told, in plain JSON: for the first run, where the CLI
+    /// makes the authority itself. `fail_on` names a service directory whose `init` fails.
+    pub(crate) fn storing_esm(dir: &Path, fail_on: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let binary = dir.join("esm");
+        let body = r#"#!/usr/bin/python3
+import json,pathlib,sys
+a=sys.argv[1:];o={}
+def take(flag):
+    if flag in a:
+        i=a.index(flag);v=a[i+1];del a[i:i+2];return v
+vault=take('--vault-path');key=take('--key-file')
+a=[x for x in a if x not in ('--no-keyring','--raw','--json','--show-derived')]
+cwd=pathlib.Path.cwd()
+if a[0]=='vault': vault=a.pop()
+vault=pathlib.Path(vault) if vault else cwd/'.esm/secrets.esm'
+if a[0]=='init':
+    if cwd.name=='FAIL_ON': raise SystemExit(3)
+    vault.parent.mkdir(exist_ok=True)
+    assert not vault.exists()
+    vault.write_text(json.dumps({'key':pathlib.Path(key).read_text(),'values':{}}));raise SystemExit(0)
+d=json.loads(vault.read_text())
+if key: assert pathlib.Path(key).read_text()==d['key']
+if a[0]=='set': d['values'][a[1]]=a[2];vault.write_text(json.dumps(d))
+elif a[0]=='get': sys.stdout.write(d['values'][a[1]])
+elif a[0]=='list': print(json.dumps([{'name':k,'derived':False} for k in d['values']]))
+elif a[0]=='vault': print('open\t'+str(vault))
+else: raise SystemExit(2)
+"#
+        .replace("FAIL_ON", fail_on)
+        .replace("\\t", "\t");
+        fs::write(&binary, body).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        binary
     }
     // This is an explicit protocol fake, not an ESM cryptography proof. Every
     // legacy init fixture still traverses Prepared::load and the real gate.

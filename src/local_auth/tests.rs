@@ -235,3 +235,106 @@ fn ens5903_bounded_capture_overflow_deadline_and_held_pipe() {
         fs::remove_file(t.path().join("child.pid")).unwrap();
     }
 }
+
+fn tree(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            let m = fs::symlink_metadata(&p).unwrap();
+            let bytes = if m.is_dir() {
+                open.push(p.clone());
+                Vec::new()
+            } else {
+                fs::read(&p).unwrap()
+            };
+            found.insert(
+                p.strip_prefix(root).unwrap().into(),
+                (m.mode() & 0o777, bytes),
+            );
+        }
+    }
+    found
+}
+fn storing(t: &TempDir, fail_on: &str) -> Executable {
+    Executable::at(&fixtures::storing_esm(&t.path().join("bin"), fail_on)).unwrap()
+}
+
+#[test]
+fn first_run_makes_one_protected_authority_and_never_a_second() {
+    let t = TempDir::new().unwrap();
+    let runtime = t.path().join("data/runtime/local");
+    assert!(untouched(&runtime).unwrap());
+    let made = Prepared::create(storing(&t, ""), &runtime, Utc::now()).unwrap();
+    let before = tree(&runtime);
+    let names: Vec<_> = before.keys().map(|p| p.to_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            ".esm-master-key",
+            "secrets",
+            "secrets/enscrive-developer",
+            "secrets/enscrive-developer/.esm",
+            "secrets/enscrive-developer/.esm/secrets.esm",
+            "secrets/enscrive-embed",
+            "secrets/enscrive-embed/.esm",
+            "secrets/enscrive-embed/.esm/secrets.esm",
+            "secrets/enscrive-observe",
+            "secrets/enscrive-observe/.esm",
+            "secrets/enscrive-observe/.esm/secrets.esm",
+        ]
+    );
+    for (p, (mode, _)) in &before {
+        let file = p.ends_with("secrets.esm") || p.ends_with(".esm-master-key");
+        assert_eq!(*mode, if file { 0o600 } else { 0o700 }, "{}", p.display());
+    }
+    // Four different secrets: the key file and one credential per role.
+    let mut secrets: BTreeSet<_> = made
+        .observe
+        .values
+        .values()
+        .filter(|v| v.len() == 64)
+        .collect();
+    assert_eq!(secrets.len(), 3);
+    let master = fs::read_to_string(runtime.join(".esm-master-key")).unwrap();
+    let master = master.trim().to_owned();
+    validate_key(&master).unwrap();
+    assert!(secrets.insert(&master));
+
+    let again = Prepared::load(storing(&t, ""), &runtime, Utc::now()).unwrap();
+    assert_eq!(again.observe.values, made.observe.values);
+    assert_eq!(again.developer.values, made.developer.values);
+    assert_eq!(again.embed.values, made.embed.values);
+    assert!(!untouched(&runtime).unwrap());
+    let refused = Prepared::create(storing(&t, ""), &runtime, Utc::now()).unwrap_err();
+    assert!(refused.contains("never replaced"));
+    assert_eq!(tree(&runtime), before);
+}
+
+#[test]
+fn a_part_of_an_authority_is_refused_and_not_completed() {
+    for part in [".esm-master-key", "secrets/enscrive-embed/.esm/secrets.esm"] {
+        let t = TempDir::new().unwrap();
+        let runtime = t.path().join("runtime");
+        let p = runtime.join(part);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "operator").unwrap();
+        let before = tree(&runtime);
+        assert!(!untouched(&runtime).unwrap());
+        assert!(Prepared::create(storing(&t, ""), &runtime, Utc::now()).is_err());
+        let named = Prepared::load(storing(&t, ""), &runtime, Utc::now()).unwrap_err();
+        assert!(named.contains("prepare existing file"), "{named}");
+        assert_eq!(tree(&runtime), before);
+    }
+}
+
+#[test]
+fn a_first_run_that_fails_leaves_nothing_and_can_be_repeated() {
+    let t = TempDir::new().unwrap();
+    let runtime = t.path().join("runtime");
+    // The last vault fails, after two were made.
+    assert!(Prepared::create(storing(&t, "enscrive-embed"), &runtime, Utc::now()).is_err());
+    assert!(tree(&runtime).is_empty());
+    Prepared::create(storing(&t, ""), &runtime, Utc::now()).unwrap();
+}
