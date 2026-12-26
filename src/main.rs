@@ -57,27 +57,27 @@ include!(concat!(env!("OUT_DIR"), "/command_tiers.rs"));
 )]
 struct Cli {
     /// API key (or set ENSCRIVE_API_KEY)
-    #[arg(long = "api-key", env = "ENSCRIVE_API_KEY", global = true)]
+    #[arg(long = "api-key", env = "ENSCRIVE_API_KEY", hide_env_values = true, global = true)]
     api_key: Option<String>,
 
     /// Optional BYOK embedding provider key forwarded as X-Embedding-Provider-Key
     #[arg(
         long = "embedding-provider-key",
-        env = "ENSCRIVE_EMBEDDING_PROVIDER_KEY",
+        env = "ENSCRIVE_EMBEDDING_PROVIDER_KEY", hide_env_values = true,
         global = true
     )]
     embedding_provider_key: Option<String>,
 
     /// Base URL of enscrive-developer (or set ENSCRIVE_BASE_URL)
-    #[arg(long = "endpoint", env = "ENSCRIVE_BASE_URL", global = true)]
+    #[arg(long = "endpoint", env = "ENSCRIVE_BASE_URL", hide_env_values = true, global = true)]
     endpoint: Option<String>,
 
     /// Base URL of the Enscrive API (alias for --endpoint; or set ENSCRIVE_API_URL)
-    #[arg(long = "api-url", env = "ENSCRIVE_API_URL", global = true)]
+    #[arg(long = "api-url", env = "ENSCRIVE_API_URL", hide_env_values = true, global = true)]
     api_url: Option<String>,
 
     /// Named CLI profile from ~/.config/enscrive/profiles.toml
-    #[arg(long = "profile", env = "ENSCRIVE_PROFILE", global = true)]
+    #[arg(long = "profile", env = "ENSCRIVE_PROFILE", hide_env_values = true, global = true)]
     profile: Option<String>,
 
     /// Output format
@@ -443,7 +443,7 @@ struct InitArgs {
 
     /// Override the release manifest URL (defaults to the configured release
     /// channel manifest). Also reads `ENSCRIVE_MANIFEST_URL`.
-    #[arg(long = "manifest-url", env = "ENSCRIVE_MANIFEST_URL")]
+    #[arg(long = "manifest-url", env = "ENSCRIVE_MANIFEST_URL", hide_env_values = true)]
     manifest_url: Option<String>,
 
     /// Require the exact signed aggregate SHA256 (64 lowercase hex characters).
@@ -11308,5 +11308,28 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
         let help = command_for_test().render_help().to_string();
         assert!(help.contains("studio"));
         assert!(help.contains("--slice developer"));
+    }
+}
+
+#[cfg(test)]
+mod help_hides_the_environment_tests {
+    fn every_arg(cmd: &clap::Command, path: &str, seen: &mut Vec<(String, clap::Arg)>) {
+        let path = format!("{path} {}", cmd.get_name());
+        seen.extend(cmd.get_arguments().map(|a| (format!("{path} {}", a.get_id()), a.clone())));
+        for sub in cmd.get_subcommands() {
+            every_arg(sub, &path, seen);
+        }
+    }
+
+    /// clap shows the current value of every `env` argument in the help, so `enscrive --help` in a
+    /// shell with ENSCRIVE_API_KEY set printed the key. No flag may show its value, secret or not.
+    #[test]
+    fn no_flag_shows_what_the_environment_holds() {
+        let mut seen = Vec::new();
+        every_arg(&<super::Cli as clap::CommandFactory>::command(), "", &mut seen);
+        let from_env: Vec<_> = seen.iter().filter(|(_, a)| a.get_env().is_some()).collect();
+        assert!(from_env.len() >= 9, "the walk reaches the subcommands: {}", from_env.len());
+        let shown: Vec<_> = from_env.iter().filter(|(_, a)| !a.is_hide_env_values_set()).map(|(p, _)| p).collect();
+        assert!(shown.is_empty(), "add `hide_env_values = true`: {shown:?}");
     }
 }

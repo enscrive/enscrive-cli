@@ -56,13 +56,13 @@ pub struct MigrateTargetArgs {
     pub canvas: Option<String>,
 
     /// Custom Enscrive Canvas Studio base URL (implies --canvas; or set ENSCRIVE_CANVAS_URL)
-    #[arg(long = "canvas-url", env = "ENSCRIVE_CANVAS_URL", global = true)]
+    #[arg(long = "canvas-url", env = "ENSCRIVE_CANVAS_URL", hide_env_values = true, global = true)]
     pub canvas_url: Option<String>,
 
     /// Optional RBAC role header (X-Enscrive-Role) for local role testing (admin, power_user, user, auditor, or custom role slug)
     #[arg(
         long = "role",
-        env = "ENSCRIVE_ROLE",
+        env = "ENSCRIVE_ROLE", hide_env_values = true,
         value_name = "ROLE",
         global = true
     )]

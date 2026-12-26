@@ -41,7 +41,7 @@ pub struct UnifiedTargetArgs {
     pub canvas: bool,
 
     /// Custom Enscrive Canvas Studio base URL (implies --canvas; default http://127.0.0.1:4173)
-    #[arg(long = "canvas-url", env = "ENSCRIVE_CANVAS_URL", global = true)]
+    #[arg(long = "canvas-url", env = "ENSCRIVE_CANVAS_URL", hide_env_values = true, global = true)]
     pub canvas_url: Option<String>,
 
     /// Emit raw JSON instead of formatted terminal output

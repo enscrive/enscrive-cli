@@ -43,7 +43,7 @@ pub struct CanvasTargetArgs {
         long = "canvas",
         alias = "canvas-url",
         value_name = "URL",
-        env = "ENSCRIVE_CANVAS_URL",
+        env = "ENSCRIVE_CANVAS_URL", hide_env_values = true,
         default_value = DEFAULT_CANVAS_URL,
         global = true
     )]
@@ -56,7 +56,7 @@ pub struct CanvasTargetArgs {
     /// Optional RBAC role header (X-Enscrive-Role) for local role testing
     #[arg(
         long = "role",
-        env = "ENSCRIVE_ROLE",
+        env = "ENSCRIVE_ROLE", hide_env_values = true,
         value_name = "ROLE",
         global = true
     )]
