@@ -1,8 +1,9 @@
 name: ci
 
 # Routine pull-request CI runs build, test, clippy, and secret scanning on
-# GitHub-hosted runners. The live self-managed qualification campaign is
-# separately requested below.
+# GitHub-hosted runners, and the public quickstart as far as it needs no
+# provider key. The live self-managed qualification campaign is separately
+# requested below.
 
 on:
   pull_request:
@@ -194,6 +195,48 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # The public quickstart on every pull request: an empty machine, the page's own commands, no key.
+  # What it covers and what it cannot is in .github/scripts/quickstart.sh.
+  quickstart:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [docker, podman]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: quickstart
+      - name: Build this pull request's CLI
+        run: cargo build --locked
+      # The same two steps as in clean-room-onboard below: a host without any Docker.
+      - name: Podman instead of Docker
+        if: matrix.runtime == 'podman'
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service 2>/dev/null || true
+          sudo rm -f /usr/bin/docker /usr/local/bin/docker /usr/bin/docker-compose
+          if command -v docker; then echo "docker is still here" >&2; exit 1; fi
+          sudo apt-get update -y
+          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs
+          version=v2.29.7
+          file=docker-compose-linux-x86_64
+          cd "$(mktemp -d)"
+          curl -fsSLO "https://github.com/docker/compose/releases/download/$version/$file"
+          curl -fsSLO "https://github.com/docker/compose/releases/download/$version/$file.sha256"
+          sha256sum -c "$file.sha256"
+          sudo install -m 0755 "$file" /usr/local/bin/docker-compose
+          systemctl --user enable --now podman.socket
+      - name: The quickstart, word for word
+        run: .github/scripts/quickstart.sh "$PWD/target/debug/enscrive"
+      - name: Service logs
+        if: failure()
+        run: tail -n 60 "$HOME"/.local/share/enscrive/runtime/local/logs/*.log || true
 
   # ENS-3054 Wave 0: live clean-room onboarding qualification campaign.
   #
