@@ -31,7 +31,11 @@ on:
         # manifest only moves after a reviewer-approved PR bumps the channel
         # toml pins AND an operator manually dispatches this workflow with the
         # matching channel. There is no automatic stage/prod advance.
-        description: "Release channel to publish (dev auto-advances; stage/prod are promotion-ceremony only)"
+        #
+        # `public` is the list behind the public installer: named versions of
+        # dev's own artifacts. This workflow signs and keeps it under
+        # pinsets/sha256/<digest>/ and points NOTHING to it.
+        description: "Release channel to publish (dev auto-advances; stage/prod are promotion-ceremony only; public is signed and kept, not published)"
         required: false
         type: choice
         default: dev
@@ -39,6 +43,7 @@ on:
           - dev
           - stage
           - prod
+          - public
       enscrive_docs_version:
         description: "enscrive-docs version tag to bundle (leave empty to resolve the latest tag automatically)"
         required: false
@@ -135,7 +140,7 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
         run: |
           set -euo pipefail
-          case "${CHANNEL}" in dev|stage|prod) ;; *) echo "::error::bad channel '${CHANNEL}'"; exit 1 ;; esac
+          case "${CHANNEL}" in dev|stage|prod|public) ;; *) echo "::error::bad channel '${CHANNEL}'"; exit 1 ;; esac
           for f in roster.toml "${CHANNEL}.toml"; do
             test -s "_deploy/channels/${f}" || { echo "::error::missing _deploy/channels/${f}"; exit 1; }
             sha256sum "_deploy/channels/${f}"
@@ -158,6 +163,8 @@ jobs:
       # job scope (not workflow scope) so the `inputs` context is unambiguously
       # available.
       CHANNEL: ${{ inputs.channel }}
+      # The public list names artifacts that dev published and tested.
+      ARTIFACTS: ${{ inputs.channel == 'public' && 'dev' || inputs.channel }}
 
     steps:
       - name: Require the pinned signing workflow ref
@@ -306,6 +313,9 @@ jobs:
           if [[ -n "${ENSCRIVE_DOCS_VERSION_INPUT}" ]]; then
             DOCS_VERSION="${ENSCRIVE_DOCS_VERSION_INPUT}"
             echo "enscrive-docs version pinned by operator: ${DOCS_VERSION}"
+          elif [[ "${CHANNEL}" == "public" ]]; then
+            DOCS_VERSION=""
+            echo "The public list names every version itself: channels/public.toml."
           else
             echo "enscrive-docs version not pinned — resolving latest tag from enscrive/enscrive-docs ..."
             DOCS_VERSION=$(gh release list \
@@ -380,7 +390,9 @@ jobs:
           channel_platform_version = channel_pins.get("platform_version", "")
           overrides = channel_pins.get("overrides", {})
 
-          components = roster.get("components", {})
+          # A component may name the only channels it belongs to.
+          components = {key: comp for key, comp in roster.get("components", {}).items()
+                        if channel in comp.get("channels", [channel])}
           if not components:
               sys.stderr.write("ERROR: roster.toml has no [components.*] tables\n")
               sys.exit(1)
@@ -569,9 +581,9 @@ jobs:
             SRC_VER="${SOURCE_VERSIONS[$REPO]}"
             for TARGET in ${PLATFORMS[$REPO]}; do
               if [[ "${KIND}" = "archive" ]]; then
-                KEY="releases/${CHANNEL}/${SRC_VER}/${TARGET}/${BINARY}.tar.gz"
+                KEY="releases/${ARTIFACTS}/${SRC_VER}/${TARGET}/${BINARY}.tar.gz"
               else
-                KEY="releases/${CHANNEL}/${SRC_VER}/${TARGET}/${BINARY}"
+                KEY="releases/${ARTIFACTS}/${SRC_VER}/${TARGET}/${BINARY}"
               fi
               echo "Checking s3://${S3_BUCKET}/${KEY} ..."
               if ! aws s3api head-object \
@@ -626,7 +638,7 @@ jobs:
               SUFFIX="${BINARY}"
             fi
             for TARGET in ${PLATFORMS[$REPO]}; do
-              KEY="releases/${CHANNEL}/${SRC_VER}/${TARGET}/${SUFFIX}"
+              KEY="releases/${ARTIFACTS}/${SRC_VER}/${TARGET}/${SUFFIX}"
 
               # Compute SHA256 by streaming the artifact itself. Robust
               # against per-binary `.sha256` sidecars not being produced
@@ -677,7 +689,7 @@ jobs:
           # not a semantic-version suffix. Timestamp tags carry no channel
           # suffix, so deriving this from VERSION mislabeled dev as stable.
           case "${CHANNEL}" in
-            dev|stage|prod) CHANNEL_LABEL="${CHANNEL}" ;;
+            dev|stage|prod|public) CHANNEL_LABEL="${CHANNEL}" ;;
             *) echo "unsupported release channel: ${CHANNEL}" >&2; exit 1 ;;
           esac
 
@@ -709,7 +721,7 @@ jobs:
               [[ "${ROW_REPO}" != "${REPO}" ]] && continue
               SOURCE_VER="${ROW_SRC_VER}"
 
-              ARTIFACT_URL="${BASE_URL}/releases/${CHANNEL}/${ROW_SRC_VER}/${ROW_TARGET}/${ROW_SUFFIX}"
+              ARTIFACT_URL="${BASE_URL}/releases/${ARTIFACTS}/${ROW_SRC_VER}/${ROW_TARGET}/${ROW_SUFFIX}"
 
               PLATFORM_ENTRY=$(jq -n \
                 --arg url "${ARTIFACT_URL}" \
@@ -828,6 +840,7 @@ jobs:
           if-no-files-found: error
 
       - name: Invalidate CloudFront cache (fire and forget)
+        if: inputs.channel != 'public'
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
