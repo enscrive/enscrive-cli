@@ -382,7 +382,7 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          sh installer/install.sh --prefix="$HOME/.local/bin"
+          sh installer/install.sh --cli-only --prefix="$HOME/.local/bin"
 
       # Build THIS PR's cli binary and install it over whatever install.sh
       # fetched, so every step from here on tests the PR's actual

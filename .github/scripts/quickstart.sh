@@ -23,7 +23,8 @@ for tool in enscrive esm cosign; do
 done
 
 echo "::group::1. Install the CLI"
-sh "$here/installer/install.sh"
+# Only the program: this walk is the one on a server.
+sh "$here/installer/install.sh" --cli-only
 # From here on the pull request's own binary, not the last release.
 install -m 0755 "$built" "$HOME/.local/bin/enscrive"
 export PATH="$HOME/.local/bin:$PATH"
