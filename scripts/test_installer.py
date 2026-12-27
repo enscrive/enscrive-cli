@@ -929,13 +929,23 @@ class WholeInstallerTests(unittest.TestCase):
             self.assertIn(rf"^https://github\.com/enscrive/enscrive-{repo.pop(name)}/\.github/workflows/release\.yml@refs/tags/", call)
             self.assertIn("https://token.actions.githubusercontent.com", call)
         self.assertEqual(repo, {})
-        self.assertIn("enscrive studio", proc.stdout.splitlines()[-3])
+        said = [line for line in proc.stdout.splitlines() if line]
+        good_news, version = said.index("in the menu"), f"  version v1, in {prefix.parent}/share/enscrive/studio-releases/v1"
+        self.assertEqual(said[good_news + 1], "Open Enscrive Studio from your programs, or type in a new terminal: enscrive studio")
+        self.assertEqual(said[-1], version)
 
     def test_a_missing_part_or_a_bad_one_changes_nothing(self):
-        for part in ("enscrive-studio", "enscrive-sessiond", "enscrive-code", "enscrive-docs", "enscrive-canvas", "enscrive"):
+        for part, known in (("enscrive-studio", "Enscrive Studio"), ("enscrive-sessiond", "Enscrive Studio"),
+                            ("enscrive-canvas", "Enscrive Studio"), ("enscrive-code", "Enscrive Code"),
+                            ("enscrive-docs", "Enscrive Docs"), ("enscrive", "The enscrive program")):
             manifest, hits = self._serve(leave_out=part)
-            self._nothing_changed(*self._install(manifest), f"{part} is not published")
+            self._nothing_changed(*self._install(manifest),
+                                  f"{known} is not available for this computer yet (Linux on Intel or AMD). Nothing was installed.")
             self.assertEqual(hits, ["/latest.json"])
+        manifest, hits = self._serve()
+        for target, known in (("aarch64-apple-darwin", "macOS on Apple silicon"), ("x86_64-apple-darwin", "macOS on Intel"),
+                              ("aarch64-unknown-linux-gnu", "Linux on ARM"), ("x86_64-unknown-linux-musl", "Alpine Linux on Intel or AMD")):
+            self._nothing_changed(*self._install(manifest, f"--target={target}"), f"is not available for this computer yet ({known}).")
         manifest, _ = self._serve(wrong="enscrive-docs")
         self._nothing_changed(*self._install(manifest), "SHA256 mismatch for enscrive-docs")
         manifest, _ = self._serve()

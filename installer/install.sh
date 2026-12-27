@@ -176,6 +176,27 @@ need_programs() {
     exit 1
 }
 
+# The names a person knows.
+name_of() {
+    case "$1" in
+        enscrive-canvas|enscrive-studio|enscrive-sessiond) printf 'Enscrive Studio' ;;
+        enscrive-code) printf 'Enscrive Code' ;;
+        enscrive-docs) printf 'Enscrive Docs' ;;
+        enscrive)      printf 'The enscrive program' ;;
+        *)             printf '%s' "$1" ;;
+    esac
+}
+system_of() {
+    case "$1" in
+        x86_64-unknown-linux-gnu)  printf 'Linux on Intel or AMD' ;;
+        x86_64-unknown-linux-musl) printf 'Alpine Linux on Intel or AMD' ;;
+        aarch64-*-linux-*)         printf 'Linux on ARM' ;;
+        aarch64-apple-darwin)      printf 'macOS on Apple silicon' ;;
+        x86_64-apple-darwin)       printf 'macOS on Intel' ;;
+        *)                         printf '%s' "$1" ;;
+    esac
+}
+
 # fetch URL FILE: with curl, or with wget where there is no curl.
 fetch() {
     if command -v curl >/dev/null 2>&1; then
@@ -578,7 +599,7 @@ stage_and_verify_binary() {
 
     echo "Downloading $_bin ($TARGET) ..."
     if ! fetch "$_bin_url" "$_bin_tmp"; then
-        echo "error: $_bin could not be downloaded. Nothing was installed." >&2
+        echo "$(name_of "$_bin") could not be downloaded. Nothing was installed." >&2
         exit 1
     fi
 
@@ -766,8 +787,7 @@ fetch "$MANIFEST_URL" "$MANIFEST_PATH" || {
 [ "$CLI_ONLY" -eq 0 ] || EVERYTHING="enscrive"
 for _part in $EVERYTHING; do
     if ! manifest_has_binary_target "$MANIFEST_PATH" "$_part" "$TARGET"; then
-        echo "error: $_part is not published for $TARGET in this list. Nothing was installed." >&2
-        echo "  list: $MANIFEST_URL" >&2
+        echo "$(name_of "$_part") is not available for this computer yet ($(system_of "$TARGET")). Nothing was installed." >&2
         exit 1
     fi
 done
@@ -822,7 +842,6 @@ else
         rm -f "$PREFIX/.$_part.new"
         ln -s "$RELEASES/current/$_part" "$PREFIX/.$_part.new" && mv -f "$PREFIX/.$_part.new" "$PREFIX/$_part"
     done
-    echo "Installed version $VERSION in $_dir"
 fi
 echo ""
 
@@ -846,6 +865,13 @@ add_prefix_to_path() {
     echo ""
 }
 
+if [ "$CLI_ONLY" -eq 0 ]; then
+    # The good news first. The program says itself whether Studio is among the programs of the desktop now.
+    "$PREFIX/enscrive-canvas" menu add || true
+    echo "Open Enscrive Studio from your programs, or type in a new terminal: enscrive studio"
+    echo ""
+fi
+
 case ":$PATH:" in
     *":$PREFIX:"*) ;;
     *)
@@ -864,11 +890,8 @@ if [ "$CLI_ONLY" -eq 1 ]; then
     echo "Next steps:"
     echo "  enscrive init --mode self-managed # fetch service stack + run locally (supported today)"
     echo "  enscrive init --mode managed      # api.enscrive.io (pre-launch — not yet accepting connections)"
-else
-    # The program says itself whether Studio is among the programs of the desktop now.
-    "$PREFIX/enscrive-canvas" menu add || true
-    echo "Open Enscrive Studio from your programs, or type in a new terminal: enscrive studio"
+    echo ""
 fi
-echo ""
 # Docs home for the public CLI (PUBLIC-CLI-DOCS proposal §4, venue B).
 echo "Docs: https://enscrive.io/docs"
+[ "$CLI_ONLY" -eq 1 ] || printf '\n  version %s, in %s\n' "$VERSION" "$_dir"
