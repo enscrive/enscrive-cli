@@ -116,7 +116,7 @@ def _make_clean_bin_dir(tmp_dir: Path, *, cosign_exit: int | None) -> str:
     bin_dir.mkdir(parents=True, exist_ok=True)
     required_tools = [
         "sh", "curl", "sha256sum", "shasum", "mktemp", "uname", "rm",
-        "mkdir", "cp", "chmod", "cut", "awk", "python3", "jq", "ls", "cat",
+        "mkdir", "cp", "mv", "dirname", "chmod", "cut", "awk", "python3", "jq", "ls", "cat",
         "tr", "printf",
     ]
     for tool in required_tools:
@@ -155,7 +155,7 @@ class LocalModeInstallerTests(unittest.TestCase):
         if env_extra:
             env.update(env_extra)
         return subprocess.run(
-            ["sh", str(INSTALL_SH), *args],
+            ["sh", str(INSTALL_SH), "--cli-only", *args],
             env=env,
             capture_output=True,
             text=True,
@@ -201,7 +201,7 @@ class LocalModeInstallerTests(unittest.TestCase):
             sh.write_text(script if pinned is None else script.replace(pin, _sha256_bytes(pinned)))
             prefix = self.tmp / name
             proc = subprocess.run(
-                ["sh", str(sh), f"--target={TEST_TARGET}", f"--prefix={prefix}",
+                ["sh", str(sh), "--cli-only", f"--target={TEST_TARGET}", f"--prefix={prefix}",
                  f"--manifest-url={base}/latest.json"],
                 env={"PATH": str(self.tmp / "bin"), "HOME": str(self.tmp / "home"), "LC_ALL": "C"},
                 capture_output=True, text=True, timeout=30, check=False)
@@ -811,15 +811,18 @@ def _make_suite_manifest(entries: dict[str, tuple[str, str, int]], *, indent: in
     return json.dumps(payload, indent=indent).encode("utf-8")
 
 
-class SuiteModeInstallerTests(unittest.TestCase):
+class WholeInstallerTests(unittest.TestCase):
+    """The normal case: Studio, its terminal service, Code, Docs and the program, all or nothing."""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="test-installer-suite-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.fixtures = {
             "enscrive": b"#!/bin/sh\necho 'enscrive cli'\n",
             "enscrive-code": b"#!/bin/sh\necho 'enscrive-code companion'\n",
-            "enscrive-canvas": b"#!/bin/sh\necho 'enscrive-canvas companion'\n",
+            "enscrive-canvas": f"#!/bin/sh\necho \"$0 $*\" >> '{self.tmp}/menu.log'\necho in the menu\n".encode(),
             "enscrive-studio": b"#!/bin/sh\necho 'enscrive-studio companion'\n",
+            "enscrive-sessiond": b"#!/bin/sh\necho 'enscrive-sessiond companion'\n",
             "enscrive-docs": b"#!/bin/sh\necho 'enscrive-docs companion'\n",
         }
         self.shas = {k: _sha256_bytes(v) for k, v in self.fixtures.items()}
@@ -830,6 +833,8 @@ class SuiteModeInstallerTests(unittest.TestCase):
         *,
         cosign_script: str | None,
         omit_tools: set[str] | None = None,
+        shell: str = "/bin/bash",
+        stubs: tuple[str, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
         bin_dir = self.tmp / f"bin-{len(list(self.tmp.glob('bin-*')))}"
         bin_dir.mkdir(parents=True, exist_ok=True)
@@ -837,7 +842,7 @@ class SuiteModeInstallerTests(unittest.TestCase):
         required_tools = [
             "sh", "curl", "sha256sum", "shasum", "mktemp", "uname", "rm",
             "mkdir", "cp", "mv", "chmod", "cut", "awk", "python3", "jq", "ls", "cat",
-            "tr", "printf", "tar", "gzip",
+            "tr", "printf", "tar", "gzip", "git", "dirname", "readlink", "date", "ln", "head", "sed", "grep",
         ]
         for tool in required_tools:
             if tool in omit:
@@ -847,6 +852,11 @@ class SuiteModeInstallerTests(unittest.TestCase):
                 link = bin_dir / tool
                 if not link.exists():
                     link.symlink_to(found)
+        for name in stubs:
+            (bin_dir / name).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (bin_dir / name).chmod(0o755)
+        if "curl" in omit and "wget" not in omit:
+            (bin_dir / "wget").symlink_to(shutil.which("wget"))
         if cosign_script is not None:
             stub = bin_dir / "cosign"
             stub.write_text(cosign_script, encoding="utf-8")
@@ -855,6 +865,7 @@ class SuiteModeInstallerTests(unittest.TestCase):
             "PATH": str(bin_dir),
             "HOME": str(self.tmp / "home"),
             "LC_ALL": "C",
+            "SHELL": shell,
         }
         return subprocess.run(
             ["sh", str(INSTALL_SH), *args],
@@ -865,260 +876,180 @@ class SuiteModeInstallerTests(unittest.TestCase):
             check=False,
         )
 
-    def test_default_without_suite_installs_only_enscrive(self):
+    def _serve(self, *, leave_out: str = "", version: str = "v1", wrong: str = "", elsewhere: str = "",
+               fixtures: dict[str, bytes] | None = None, indent: int | None = None, archive: bytes | None = None):
+        """A list and its files on localhost. Returns (address of the list, what was asked for)."""
         routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
         httpd, hits = _start_fixture_server(routes)
         self.addCleanup(httpd.shutdown)
         self.addCleanup(httpd.server_close)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         entries = {}
+        for name, data in (fixtures or self.fixtures).items():
+            path = f"/{name}"
+            if name == "enscrive-code" and archive is not None:
+                data, path = archive, f"/{name}.tar.gz"
+            routes[path] = (200, data, {})
+            routes[f"{path}.bundle"] = (200, b"{}", {})
+            url = f"https://evil.example/{name}" if name == elsewhere else base + path
+            if name != leave_out:
+                entries[name] = (url, "0" * 64 if name == wrong else _sha256_bytes(data), len(data))
+        listed = _make_suite_manifest(entries, indent=indent).replace(b"v20261211-0000", version.encode())
+        routes["/latest.json"] = (200, listed, {"Content-Type": "application/json"})
+        return f"{base}/latest.json", hits
+
+    def _install(self, manifest: str, *args: str, prefix: Path | None = None, cosign: str | None = "#!/bin/sh\nexit 0\n", **kw):
+        prefix = prefix or self.tmp / "home" / ".local" / "bin"
+        (self.tmp / "home").mkdir(exist_ok=True)
+        return self._run_with_custom_cosign(
+            [f"--target={TEST_TARGET}", f"--prefix={prefix}", f"--manifest-url={manifest}", *args], cosign_script=cosign, **kw), prefix
+
+    def _nothing_changed(self, proc, prefix: Path, says: str):
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(says, proc.stderr)
+        self.assertFalse(prefix.exists(), list(prefix.iterdir()) if prefix.exists() else "")
+        self.assertFalse((prefix.parent / "share").exists())
+        self.assertEqual([p.name for p in (self.tmp / "home").iterdir() if p.name.startswith(".") and p.name != ".local"], [])
+
+    def test_everything_comes_checked_against_its_own_signer(self):
+        manifest, hits = self._serve()
+        log = self.tmp / "cosign-calls.log"
+        proc, prefix = self._install(manifest, cosign=f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexit 0\n')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         for name, data in self.fixtures.items():
-            routes[f"/{name}"] = (200, data, {})
-            entries[name] = (f"{base}/{name}", self.shas[name], len(data))
-        routes["/latest.json"] = (200, _make_suite_manifest(entries), {"Content-Type": "application/json"})
-
-        prefix = self.tmp / "prefix-default-only"
-        proc = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix}", f"--manifest-url={base}/latest.json", "--local"],
-            cosign_script=None,
-        )
-        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-        self.assertTrue((prefix / "enscrive").is_file())
-        for comp in ("enscrive-code", "enscrive-canvas", "enscrive-studio", "enscrive-docs"):
-            self.assertFalse((prefix / comp).exists())
-            self.assertNotIn(f"/{comp}", hits)
-
-    def test_suite_cosign_verifies_every_binary_with_per_repo_identity(self):
-        routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
-        httpd, hits = _start_fixture_server(routes)
-        self.addCleanup(httpd.shutdown)
-        self.addCleanup(httpd.server_close)
-        base = f"http://127.0.0.1:{httpd.server_address[1]}"
-        entries = {}
-        for name, data in self.fixtures.items():
-            routes[f"/{name}"] = (200, data, {})
-            routes[f"/{name}.bundle"] = (200, b'{"mediaType":"application/vnd.dev.sigstore.bundle"}', {})
-            entries[name] = (f"{base}/{name}", self.shas[name], len(data))
-        routes["/latest.json"] = (200, _make_suite_manifest(entries), {"Content-Type": "application/json"})
-
-        cosign_log = self.tmp / "cosign-calls.log"
-        cosign_stub = (
-            "#!/bin/sh\n"
-            f'printf "%s\\n" "$*" >> "{cosign_log}"\n'
-            "exit 0\n"
-        )
-        prefix = self.tmp / "prefix-suite-signed"
-        proc = self._run_with_custom_cosign(
-            [
-                f"--target={TEST_TARGET}",
-                f"--prefix={prefix}",
-                f"--manifest-url={base}/latest.json",
-                "--suite",
-            ],
-            cosign_script=cosign_stub,
-        )
-        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-
-        for name, data in self.fixtures.items():
-            installed = prefix / name
-            self.assertTrue(installed.is_file(), f"expected {name} to be installed")
-            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
-            self.assertEqual(installed.read_bytes(), data)
+            self.assertEqual((prefix / name).read_bytes(), data)
+            self.assertEqual(stat.S_IMODE((prefix / name).stat().st_mode), 0o755)
             self.assertIn(f"/{name}.bundle", hits)
+        calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(calls), 6)
+        repo = {"enscrive": "cli", "enscrive-canvas": "canvas", "enscrive-studio": "canvas", "enscrive-sessiond": "canvas",
+                "enscrive-code": "code", "enscrive-docs": "docs"}
+        for call in calls:
+            name = call.rsplit("/", 1)[1]
+            self.assertIn(rf"^https://github\.com/enscrive/enscrive-{repo.pop(name)}/\.github/workflows/release\.yml@refs/tags/", call)
+            self.assertIn("https://token.actions.githubusercontent.com", call)
+        self.assertEqual(repo, {})
+        self.assertIn("enscrive studio", proc.stdout.splitlines()[-3])
 
-        calls = cosign_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(calls), 5, f"expected 5 cosign calls, got:\n{calls}")
-        expected_identities = [
-            r"^https://github\.com/enscrive/enscrive-cli/\.github/workflows/release\.yml@refs/tags/",
-            r"^https://github\.com/enscrive/enscrive-code/\.github/workflows/release\.yml@refs/tags/",
-            r"^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/",
-            r"^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/",
-            r"^https://github\.com/enscrive/enscrive-docs/\.github/workflows/release\.yml@refs/tags/",
-        ]
-        for call_line, expected_id in zip(calls, expected_identities):
-            self.assertIn(expected_id, call_line)
-            self.assertIn("https://token.actions.githubusercontent.com", call_line)
+    def test_a_missing_part_or_a_bad_one_changes_nothing(self):
+        for part in ("enscrive-studio", "enscrive-sessiond", "enscrive-code", "enscrive-docs", "enscrive-canvas", "enscrive"):
+            manifest, hits = self._serve(leave_out=part)
+            self._nothing_changed(*self._install(manifest), f"{part} is not published")
+            self.assertEqual(hits, ["/latest.json"])
+        manifest, _ = self._serve(wrong="enscrive-docs")
+        self._nothing_changed(*self._install(manifest), "SHA256 mismatch for enscrive-docs")
+        manifest, _ = self._serve()
+        self._nothing_changed(*self._install(manifest, cosign='#!/bin/sh\ncase "$*" in *enscrive-docs*) exit 1;; esac\n'),
+                              "cosign bundle verification FAILED for enscrive-docs")
+        manifest, _ = self._serve(elsewhere="enscrive-code")
+        self._nothing_changed(*self._install(manifest, "--local", cosign=None), "non-localhost URL")
+        for version in ("../../x", ".hidden", "a b"):
+            manifest, _ = self._serve(version=version)
+            proc, prefix = self._install(manifest)
+            self.assertIn("no usable version", proc.stderr)
+            self.assertEqual(list(prefix.iterdir()), [])
 
-    def test_suite_fails_closed_atomically_when_companion_cosign_or_sha_fails(self):
-        routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
-        httpd, _hits = _start_fixture_server(routes)
-        self.addCleanup(httpd.shutdown)
-        self.addCleanup(httpd.server_close)
-        base = f"http://127.0.0.1:{httpd.server_address[1]}"
-
-        # Case 1: companion missing .bundle -> hard fail, NOTHING installed (not even enscrive!)
-        routes["/enscrive"] = (200, self.fixtures["enscrive"], {})
-        routes["/enscrive.bundle"] = (200, b"{}", {})
-        routes["/enscrive-canvas"] = (200, self.fixtures["enscrive-canvas"], {})
-        routes["/latest.json"] = (
-            200,
-            _make_suite_manifest({
-                "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
-                "enscrive-canvas": (f"{base}/enscrive-canvas", self.shas["enscrive-canvas"], len(self.fixtures["enscrive-canvas"])),
-            }),
-            {"Content-Type": "application/json"},
-        )
-        prefix1 = self.tmp / "prefix-missing-comp-bundle"
-        proc1 = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix1}", f"--manifest-url={base}/latest.json", "--suite"],
-            cosign_script="#!/bin/sh\nexit 0\n",
-        )
-        self.assertNotEqual(proc1.returncode, 0)
-        self.assertIn("failed to download cosign bundle", proc1.stderr)
-        self.assertFalse((prefix1 / "enscrive").exists())
-        self.assertFalse((prefix1 / "enscrive-canvas").exists())
-
-        # Case 2: companion cosign verify fails -> hard fail, NOTHING installed!
-        routes["/enscrive-canvas.bundle"] = (200, b"{}", {})
-        fail_canvas_cosign = (
-            "#!/bin/sh\n"
-            'case "$*" in *enscrive-canvas*) exit 1 ;; *) exit 0 ;; esac\n'
-        )
-        prefix2 = self.tmp / "prefix-bad-comp-sig"
-        proc2 = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix2}", f"--manifest-url={base}/latest.json", "--suite"],
-            cosign_script=fail_canvas_cosign,
-        )
-        self.assertNotEqual(proc2.returncode, 0)
-        self.assertIn("cosign bundle verification FAILED for enscrive-canvas", proc2.stderr)
-        self.assertFalse((prefix2 / "enscrive").exists())
-        self.assertFalse((prefix2 / "enscrive-canvas").exists())
-
-        # Case 3: companion SHA256 mismatch under --local -> hard fail, NOTHING installed!
-        routes["/bad-sha.json"] = (
-            200,
-            _make_suite_manifest({
-                "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
-                "enscrive-canvas": (f"{base}/enscrive-canvas", "0" * 64, len(self.fixtures["enscrive-canvas"])),
-            }),
-            {"Content-Type": "application/json"},
-        )
-        prefix3 = self.tmp / "prefix-bad-comp-sha"
-        proc3 = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix3}", f"--manifest-url={base}/bad-sha.json", "--suite", "--local"],
-            cosign_script=None,
-        )
-        self.assertNotEqual(proc3.returncode, 0)
-        self.assertIn("SHA256 mismatch for enscrive-canvas", proc3.stderr)
-        self.assertFalse((prefix3 / "enscrive").exists())
-        self.assertFalse((prefix3 / "enscrive-canvas").exists())
-
-    def test_suite_local_rejects_non_localhost_companion_url_and_works_with_awk_fallback(self):
-        routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
-        httpd, _hits = _start_fixture_server(routes)
-        self.addCleanup(httpd.shutdown)
-        self.addCleanup(httpd.server_close)
-        base = f"http://127.0.0.1:{httpd.server_address[1]}"
-        routes["/enscrive"] = (200, self.fixtures["enscrive"], {})
-        routes["/enscrive-code"] = (200, self.fixtures["enscrive-code"], {})
-        routes["/evil-comp.json"] = (
-            200,
-            _make_suite_manifest({
-                "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
-                "enscrive-code": ("https://evil.example/enscrive-code", self.shas["enscrive-code"], len(self.fixtures["enscrive-code"])),
-            }),
-            {"Content-Type": "application/json"},
-        )
-        prefix_evil = self.tmp / "prefix-evil-comp"
-        proc_evil = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix_evil}", f"--manifest-url={base}/evil-comp.json", "--suite", "--local"],
-            cosign_script=None,
-        )
-        self.assertNotEqual(proc_evil.returncode, 0)
-        self.assertIn("non-localhost URL", proc_evil.stderr)
-        self.assertFalse((prefix_evil / "enscrive").exists())
-        self.assertFalse((prefix_evil / "enscrive-code").exists())
-
-        # Pure awk fallback (neither python3 nor jq on PATH) with pretty-printed manifest
-        routes["/awk-suite.json"] = (
-            200,
-            _make_suite_manifest(
-                {
-                    "enscrive-code": (f"{base}/enscrive-code", self.shas["enscrive-code"], len(self.fixtures["enscrive-code"])),
-                    "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
-                },
-                indent=2,
-            ),
-            {"Content-Type": "application/json"},
-        )
-        prefix_awk = self.tmp / "prefix-awk-suite"
-        proc_awk = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix_awk}", f"--manifest-url={base}/awk-suite.json", "--suite", "--local"],
-            cosign_script=None,
-            omit_tools={"python3", "jq"},
-        )
-        self.assertEqual(proc_awk.returncode, 0, f"stdout={proc_awk.stdout}\nstderr={proc_awk.stderr}")
-        self.assertEqual((prefix_awk / "enscrive").read_bytes(), self.fixtures["enscrive"])
-        self.assertEqual((prefix_awk / "enscrive-code").read_bytes(), self.fixtures["enscrive-code"])
-        self.assertFalse((prefix_awk / "enscrive-canvas").exists())
-
-    def test_suite_extracts_verified_tar_gz_archive_and_rejects_path_traversal(self):
+    def test_an_archive_is_unpacked_and_cannot_write_elsewhere(self):
         import io
         import tarfile
 
-        def make_tgz(member_name: str, payload: bytes) -> bytes:
+        def packed(member: str) -> bytes:
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-                info = tarfile.TarInfo(name=member_name)
-                info.size = len(payload)
-                info.mode = 0o755
-                tf.addfile(info, io.BytesIO(payload))
+                info = tarfile.TarInfo(name=member)
+                info.size, info.mode = len(self.fixtures["enscrive-code"]), 0o755
+                tf.addfile(info, io.BytesIO(self.fixtures["enscrive-code"]))
             return buf.getvalue()
 
-        good_tgz = make_tgz(
-            "enscrive-code-v20261209-2312-linux-x86_64/enscrive-code",
-            self.fixtures["enscrive-code"],
-        )
-        bad_tgz = make_tgz("../escape/enscrive-code", self.fixtures["enscrive-code"])
+        manifest, _ = self._serve(archive=packed("../escape/enscrive-code"))
+        self._nothing_changed(*self._install(manifest), "unsafe path in archive")
+        manifest, _ = self._serve(archive=packed("enscrive-code-v1/enscrive-code"))
+        proc, prefix = self._install(manifest)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((prefix / "enscrive-code").read_bytes(), self.fixtures["enscrive-code"])
 
-        routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
-        httpd, hits = _start_fixture_server(routes)
-        self.addCleanup(httpd.shutdown)
-        self.addCleanup(httpd.server_close)
-        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    def test_a_new_version_keeps_the_one_before_and_a_failed_one_changes_nothing(self):
+        proc, prefix = self._install(self._serve(version="v1")[0])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        releases = prefix.parent / "share" / "enscrive" / "studio-releases"
+        newer = {name: data + b"# two\n" for name, data in self.fixtures.items()}
+        proc, _ = self._install(self._serve(version="v2", fixtures=newer, wrong="enscrive-docs")[0])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual((releases / "current").resolve().name, "v1")
+        self.assertEqual(sorted(p.name for p in releases.iterdir()), ["current", "v1"])
+        proc, _ = self._install(self._serve(version="v2", fixtures=newer)[0])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for name in self.fixtures:
+            self.assertEqual((prefix / name).read_bytes(), newer[name])
+            self.assertEqual((releases / "previous" / name).read_bytes(), self.fixtures[name])
+        # The same version once more is a folder of its own: what runs keeps its files.
+        proc, _ = self._install(self._serve(version="v2", fixtures=newer)[0])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotEqual((releases / "current").resolve(), releases / "v2")
+        self.assertEqual((releases / "previous").resolve(), releases / "v2")
+        self.assertEqual([p.name for p in releases.iterdir() if p.name.startswith(".")], [])
 
-        routes["/enscrive"] = (200, self.fixtures["enscrive"], {})
-        routes["/enscrive.bundle"] = (200, b"{}", {})
-        routes["/enscrive-code.tar.gz"] = (200, good_tgz, {})
-        routes["/enscrive-code.tar.gz.bundle"] = (200, b"{}", {})
-        routes["/latest.json"] = (
-            200,
-            _make_suite_manifest({
-                "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
-                "enscrive-code": (f"{base}/enscrive-code.tar.gz", _sha256_bytes(good_tgz), len(good_tgz)),
-            }),
-            {"Content-Type": "application/json"},
-        )
+    def test_it_takes_the_place_of_an_older_plain_program(self):
+        prefix = self.tmp / "home" / ".local" / "bin"
+        prefix.mkdir(parents=True)
+        (prefix / "enscrive").write_bytes(b"old")
+        proc, _ = self._install(self._serve()[0])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((prefix / "enscrive").read_bytes(), self.fixtures["enscrive"])
 
-        prefix_ok = self.tmp / "prefix-suite-tgz"
-        proc_ok = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix_ok}", f"--manifest-url={base}/latest.json", "--suite"],
-            cosign_script="#!/bin/sh\nexit 0\n",
-        )
-        self.assertEqual(proc_ok.returncode, 0, f"stdout={proc_ok.stdout}\nstderr={proc_ok.stderr}")
-        self.assertEqual((prefix_ok / "enscrive-code").read_bytes(), self.fixtures["enscrive-code"])
-        self.assertIn("/enscrive-code.tar.gz.bundle", hits)
+    def test_wget_without_curl_and_neither_python_nor_jq(self):
+        manifest, _ = self._serve(indent=2)
+        proc, prefix = self._install(manifest, omit_tools={"curl", "python3", "jq"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((prefix / "enscrive-studio").read_bytes(), self.fixtures["enscrive-studio"])
 
-        # Path traversal tarball must fail closed atomically
-        routes["/bad-code.tar.gz"] = (200, bad_tgz, {})
-        routes["/bad-code.tar.gz.bundle"] = (200, b"{}", {})
-        routes["/bad-tgz.json"] = (
-            200,
-            _make_suite_manifest({
-                "enscrive": (f"{base}/enscrive", self.shas["enscrive"], len(self.fixtures["enscrive"])),
-                "enscrive-code": (f"{base}/bad-code.tar.gz", _sha256_bytes(bad_tgz), len(bad_tgz)),
-            }),
-            {"Content-Type": "application/json"},
-        )
-        prefix_bad = self.tmp / "prefix-suite-bad-tgz"
-        proc_bad = self._run_with_custom_cosign(
-            [f"--target={TEST_TARGET}", f"--prefix={prefix_bad}", f"--manifest-url={base}/bad-tgz.json", "--suite"],
-            cosign_script="#!/bin/sh\nexit 0\n",
-        )
-        self.assertNotEqual(proc_bad.returncode, 0)
-        self.assertIn("unsafe path in archive", proc_bad.stderr)
-        self.assertFalse((prefix_bad / "enscrive").exists())
-        self.assertFalse((prefix_bad / "enscrive-code").exists())
+    def test_what_is_missing_is_named_with_the_line_that_repairs_it(self):
+        manifest, hits = self._serve()
+        for omit, managers, what, line in (
+                ({"git"}, ("apt-get",), "git", "sudo apt install git"),
+                ({"git", "curl", "wget"}, ("dnf",), "git and curl", "sudo dnf install git curl"),
+                ({"curl", "wget"}, ("pacman",), "curl", "sudo pacman -S curl"),
+                ({"git"}, (), "git", None)):
+            proc, prefix = self._install(manifest, omit_tools=omit, stubs=managers)
+            self._nothing_changed(proc, prefix, f"Enscrive needs {what}, which this computer does not have.")
+            self.assertEqual(line is not None, "Type this line" in proc.stderr)
+            if line:
+                self.assertIn(f"\n  {line}\n", proc.stderr)
+            self.assertEqual(proc.stdout, "")
+        self.assertEqual(hits, [])
+
+    def test_only_the_program_for_servers(self):
+        manifest, hits = self._serve(leave_out="enscrive-studio")
+        proc, prefix = self._install(manifest, "--cli-only", omit_tools={"git"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([p.name for p in prefix.iterdir()], ["enscrive"])
+        self.assertFalse((prefix / "enscrive").is_symlink())
+        self.assertFalse((prefix.parent / "share").exists())
+        self.assertEqual([h for h in hits if "enscrive-" in h], [])
+        self.assertFalse((self.tmp / "home" / ".bashrc").exists())
+
+    def test_the_path_is_added_once_and_studio_is_in_the_menu(self):
+        prefix = self.tmp / "home" / "my bin"
+        manifest, _ = self._serve()
+        for _ in range(2):
+            proc, _ = self._install(manifest, prefix=prefix)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("NOTE:", proc.stdout)
+            self.assertIn("in the menu", proc.stdout)
+        text = (self.tmp / "home" / ".bashrc").read_text(encoding="utf-8")
+        self.assertEqual(text.count("added by the Enscrive installer"), 1)
+        found = subprocess.run(["sh", "-c", f'. "{self.tmp}/home/.bashrc"; command -v enscrive-canvas'],
+                               capture_output=True, text=True, check=True)
+        self.assertEqual(found.stdout.strip(), f"{prefix}/enscrive-canvas")
+        # By the name that stays, not by today's folder.
+        self.assertEqual((self.tmp / "menu.log").read_text(encoding="utf-8"), f"{prefix}/enscrive-canvas menu add\n" * 2)
+
+    def test_the_profile_is_left_alone_when_asked_or_unknown(self):
+        for shell, extra in (("/bin/bash", ("--no-modify-path",)), ("/usr/bin/fish", ())):
+            proc, _ = self._install(self._serve()[0], *extra, shell=shell)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("NOTE:", proc.stdout)
+            self.assertEqual([p.name for p in (self.tmp / "home").iterdir()], [".local"])
 
 
 if __name__ == "__main__":

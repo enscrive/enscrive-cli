@@ -26,7 +26,19 @@ One binary. Same commands either way.
 curl -fsSL https://install.enscrive.io/install.sh | sh
 ```
 
-Installs the `enscrive` CLI binary to `~/.local/bin/enscrive`. No sudo required.
+or, without curl:
+
+```sh
+wget -qO- https://install.enscrive.io/install.sh | sh
+```
+
+Installs Enscrive Studio with its terminal service, Enscrive Code, Enscrive Docs and the
+`enscrive` program. Every part is checked against its signature, and if one is missing or
+wrong, nothing is changed. No sudo required. It needs `git`; if it is not there, the
+installer names the line that installs it.
+
+The programs lie in `~/.local/share/enscrive/studio-releases`, one folder for each version;
+`~/.local/bin` leads to the one in use. The version before is kept.
 
 **Channels:**
 - Production (default): `https://install.enscrive.io/install.sh`
@@ -53,11 +65,15 @@ curl -fsSL https://install.enscrive.io/install.sh | sh -s -- --target=x86_64-unk
 # Install an unsigned local dev build from a strict localhost server (SHA-256 still verified)
 curl -fsSL http://127.0.0.1:8080/install.sh | sh -s -- --local --manifest-url=http://127.0.0.1:8080/latest.json
 
+# Only the command line program, for servers and CI
+curl -fsSL https://install.enscrive.io/install.sh | sh -s -- --cli-only
+
 # Skip cosign bundle verification (debug only — NOT recommended)
 curl -fsSL https://install.enscrive.io/install.sh | sh -s -- --insecure
 ```
 
-If `~/.local/bin` is not on your `PATH`, the installer will remind you how to add it.
+If `~/.local/bin` is not on your `PATH`, the installer adds it to `~/.bashrc` or `~/.zshrc`
+and says so (`--no-modify-path` leaves the file alone).
 
 ### Build from source
 

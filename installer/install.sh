@@ -3,6 +3,7 @@
 #
 # Canonical per-channel install commands:
 #   prod (public):  curl -fsSL https://install.enscrive.io/install.sh | sh
+#              or:  wget -qO- https://install.enscrive.io/install.sh | sh
 #   stage:          curl -fsSL https://install.enscrive.io/stage/install.sh | sh
 #   dev:            curl -fsSL https://install.enscrive.io/dev/install.sh | sh
 #
@@ -41,11 +42,8 @@
 #   --target=<triple>     Override platform detection (e.g. for cross-machine prep)
 #   --prefix=<dir>        Override install directory (default: ~/.local/bin)
 #   --manifest-url=<url>  Override manifest URL (used by smoke tests and CI)
-#   --suite               Also install any available workstation companion binaries
-#                         listed in the manifest (enscrive-code, enscrive-canvas,
-#                         enscrive-studio, enscrive-docs), enforcing mandatory
-#                         SHA-256 + Fulcio/Rekor cosign .bundle verification on
-#                         every binary identically to enscrive
+#   --no-modify-path      Leave the shell profile alone
+#   --cli-only            Only the program `enscrive`, for servers and CI
 #   --local               Accept an unsigned locally built binary ONLY when the
 #                         manifest (and binary) URL host is strictly localhost,
 #                         127.0.0.1, or [::1]. SHA-256 is still verified.
@@ -88,8 +86,10 @@ PREFIX="${ENSCRIVE_INSTALL_PREFIX:-$DEFAULT_PREFIX}"
 TARGET_OVERRIDE=""
 INSECURE=0
 LOCAL=0
-SUITE=0
-SUITE_COMPANIONS="enscrive-code enscrive-canvas enscrive-studio enscrive-docs"
+CLI_ONLY=0
+MODIFY_PATH=1
+# What one installation is made of. All of it is checked and put in place, or nothing.
+EVERYTHING="enscrive enscrive-canvas enscrive-studio enscrive-sessiond enscrive-code enscrive-docs"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -99,7 +99,9 @@ for arg in "$@"; do
         --target=*)   TARGET_OVERRIDE="${arg#--target=}" ;;
         --prefix=*)   PREFIX="${arg#--prefix=}" ;;
         --manifest-url=*) MANIFEST_URL="${arg#--manifest-url=}" ;;
-        --suite)      SUITE=1 ;;
+        --suite)      ;; # what older programs told people to type; it is the normal case now
+        --cli-only)   CLI_ONLY=1 ;;
+        --no-modify-path) MODIFY_PATH=0 ;;
         --local)      LOCAL=1 ;;
         --insecure)   INSECURE=1 ;;
         --help|-h)
@@ -108,12 +110,10 @@ Usage: install.sh [OPTIONS]
 
 Options:
   --target=<triple>     Override platform detection
-  --prefix=<dir>        Install directory (default: ~/.local/bin)
+  --prefix=<dir>        Where the programs can be started (default: ~/.local/bin)
   --manifest-url=<url>  Override manifest URL (for testing/CI)
-  --suite               Also install available workstation companion binaries
-                        from the manifest (enscrive-code, enscrive-canvas,
-                        enscrive-studio, enscrive-docs) with mandatory SHA-256
-                        and Fulcio/Rekor cosign verification on every binary
+  --no-modify-path      Do not add the install directory to your PATH
+  --cli-only            Install only the command line program, for servers and CI
   --local               Accept an unsigned locally built binary ONLY when the
                         manifest URL host is strictly localhost, 127.0.0.1, or
                         [::1] (SHA-256 checksum is still verified)
@@ -144,6 +144,46 @@ require_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
         echo "error: missing required command: $1" >&2
         exit 1
+    fi
+}
+
+# Stop with the one line that repairs it, before anything is fetched.
+need_programs() {
+    _missing=""
+    [ "$CLI_ONLY" -eq 1 ] || command -v git >/dev/null 2>&1 || _missing="git"
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        _missing="${_missing:+$_missing }curl"
+    fi
+    [ -n "$_missing" ] || return 0
+    if command -v apt-get >/dev/null 2>&1; then _how="sudo apt install $_missing"
+    elif command -v dnf >/dev/null 2>&1; then _how="sudo dnf install $_missing"
+    elif command -v pacman >/dev/null 2>&1; then _how="sudo pacman -S $_missing"
+    elif command -v zypper >/dev/null 2>&1; then _how="sudo zypper install $_missing"
+    else _how=""
+    fi
+    case "$_missing" in *" "*) _what="git and curl" ;; *) _what="$_missing" ;; esac
+    echo "Enscrive needs $_what, which this computer does not have. Nothing was installed." >&2
+    if [ -n "$_how" ]; then
+        echo "Type this line, then start the installer again:" >&2
+        echo "" >&2
+        echo "  $_how" >&2
+    fi
+    exit 1
+}
+
+# fetch URL FILE: with curl, or with wget where there is no curl.
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        if [ "$LOCAL" -eq 1 ]; then
+            # No redirects in --local mode: a localhost server cannot send an unsigned install elsewhere.
+            curl -fsSL --max-redirs 0 --proto '=http,https' --retry 3 --retry-delay 2 "$1" -o "$2"
+        else
+            curl -fsSL --retry 3 --retry-delay 2 "$1" -o "$2"
+        fi
+    elif [ "$LOCAL" -eq 1 ]; then
+        wget -q --max-redirect=0 -O "$2" "$1"
+    else
+        wget -q -O "$2" "$1"
     fi
 }
 
@@ -454,7 +494,7 @@ cosign_identity_for_binary() {
         enscrive-code)
             printf '%s' '^https://github\.com/enscrive/enscrive-code/\.github/workflows/release\.yml@refs/tags/'
             ;;
-        enscrive-canvas|enscrive-studio)
+        enscrive-canvas|enscrive-studio|enscrive-sessiond)
             printf '%s' '^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/'
             ;;
         enscrive-docs)
@@ -471,7 +511,7 @@ cosign_identity_for_binary() {
 # cosign itself. A machine that has one keeps it. On Linux x86_64 without one,
 # the release below is fetched and used only if its bytes match this checksum:
 # the pin comes with this script, not from the server that serves the file. It is
-# installed next to enscrive, because `enscrive init` verifies with it too.
+# installed with enscrive, because `enscrive init` verifies with it too.
 # Anywhere else, or if the download fails, the install stops as before.
 # ---------------------------------------------------------------------------
 COSIGN="cosign"
@@ -485,9 +525,8 @@ fetch_cosign_if_missing() {
     fi
     [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || return 1
     echo "cosign is not installed; fetching cosign $COSIGN_VERSION to verify signatures ..."
-    curl -fsSL --proto '=https' --retry 2 --max-time 300 \
-        "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64" \
-        -o "$TMPDIR_WORK/cosign" || return 1
+    fetch "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64" \
+        "$TMPDIR_WORK/cosign" || return 1
     if [ "$(sha256_file "$TMPDIR_WORK/cosign")" != "$COSIGN_SHA256" ]; then
         echo "error: the downloaded cosign $COSIGN_VERSION does not match its pinned SHA256; it was not run." >&2
         exit 1
@@ -533,14 +572,9 @@ stage_and_verify_binary() {
     fi
 
     echo "Downloading $_bin ($TARGET) ..."
-    if [ "$LOCAL" -eq 1 ]; then
-        curl -fSL --max-redirs 0 --proto '=http,https' --retry 3 --retry-delay 2 --max-time 0 \
-            --progress-bar \
-            "$_bin_url" -o "$_bin_tmp"
-    else
-        curl -fSL --retry 3 --retry-delay 2 --max-time 0 \
-            --progress-bar \
-            "$_bin_url" -o "$_bin_tmp"
+    if ! fetch "$_bin_url" "$_bin_tmp"; then
+        echo "error: $_bin could not be downloaded. Nothing was installed." >&2
+        exit 1
     fi
 
     # SHA256 verification (mandatory — enforced in ALL modes including --local)
@@ -590,7 +624,7 @@ stage_and_verify_binary() {
         fi
 
         echo "Fetching cosign bundle ($_bin) ..."
-        if ! curl -fsSL --max-time 10 "$_bundle_url" -o "$_bundle_tmp"; then
+        if ! fetch "$_bundle_url" "$_bundle_tmp"; then
             echo "" >&2
             echo "error: failed to download cosign bundle: $_bundle_url" >&2
             echo "" >&2
@@ -690,7 +724,7 @@ fi
 # ---------------------------------------------------------------------------
 # Prerequisites
 # ---------------------------------------------------------------------------
-require_cmd curl
+need_programs
 
 # ---------------------------------------------------------------------------
 # Resolve target triple
@@ -715,72 +749,120 @@ MANIFEST_PATH="$TMPDIR_WORK/latest.json"
 # Fetch manifest
 # ---------------------------------------------------------------------------
 echo "Fetching manifest from $MANIFEST_URL ..."
-if [ "$LOCAL" -eq 1 ]; then
-    # Refuse redirects in --local mode so a localhost server cannot redirect
-    # an unsigned install to a remote host.
-    curl -fsSL --max-redirs 0 --proto '=http,https' "$MANIFEST_URL" -o "$MANIFEST_PATH"
-else
-    curl -fsSL "$MANIFEST_URL" -o "$MANIFEST_PATH"
-fi
+fetch "$MANIFEST_URL" "$MANIFEST_PATH" || {
+    echo "error: the list of programs could not be downloaded. Nothing was installed." >&2
+    exit 1
+}
 
 # ---------------------------------------------------------------------------
-# Stage and verify `enscrive` (always required) plus optional `--suite` binaries.
-# All selected binaries are verified BEFORE anything is copied into PREFIX so
-# a tampered or unsigned companion aborts cleanly with nothing installed.
+# Everything or nothing: each part must be in the list, and each is downloaded
+# and verified, BEFORE anything is changed on this computer.
 # ---------------------------------------------------------------------------
-STAGED_BINARIES="enscrive"
-stage_and_verify_binary "enscrive"
-
-if [ "$SUITE" -eq 1 ]; then
-    echo ""
-    echo "Workstation suite mode (--suite): checking available companion binaries ..."
-    for _comp in $SUITE_COMPANIONS; do
-        if manifest_has_binary_target "$MANIFEST_PATH" "$_comp" "$TARGET"; then
-            stage_and_verify_binary "$_comp"
-            STAGED_BINARIES="$STAGED_BINARIES $_comp"
-        else
-            echo "Skipping $_comp (not published for $TARGET in this manifest)."
-        fi
-    done
-fi
+[ "$CLI_ONLY" -eq 0 ] || EVERYTHING="enscrive"
+for _part in $EVERYTHING; do
+    if ! manifest_has_binary_target "$MANIFEST_PATH" "$_part" "$TARGET"; then
+        echo "error: $_part is not published for $TARGET in this list. Nothing was installed." >&2
+        echo "  list: $MANIFEST_URL" >&2
+        exit 1
+    fi
+done
+for _part in $EVERYTHING; do
+    stage_and_verify_binary "$_part"
+done
+[ "$COSIGN_FETCHED" -eq 0 ] || EVERYTHING="$EVERYTHING cosign"
 
 # ---------------------------------------------------------------------------
-# Install all verified binaries
+# Put them in place. One version is one folder; `current` names the one in use,
+# and the names in PREFIX lead through it, so that all parts change at once and
+# the version before stays whole (`previous`). The place beside ~/.local/bin is
+# the one from which Studio's terminal service takes over running terminals.
 # ---------------------------------------------------------------------------
-mkdir -p "$PREFIX"
-echo ""
-if [ "$COSIGN_FETCHED" -eq 1 ]; then
-    STAGED_BINARIES="$STAGED_BINARIES cosign"
-fi
-for _inst_bin in $STAGED_BINARIES; do
-    _install_path="$PREFIX/$_inst_bin"
-    cp "$TMPDIR_WORK/$_inst_bin" "$_install_path"
-    chmod 0755 "$_install_path"
-    echo "Installed: $_install_path"
+case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
+RELEASES="$(dirname "$PREFIX")/share/enscrive/studio-releases"
+cannot() { echo "error: $1 Nothing was changed." >&2; exit 1; }
+mkdir -p "$PREFIX" 2>/dev/null && [ -w "$PREFIX" ] || cannot "$PREFIX cannot be written."
+for _part in $EVERYTHING; do
+    [ ! -d "$PREFIX/$_part" ] || cannot "$PREFIX/$_part is a folder."
+    chmod 0755 "$TMPDIR_WORK/$_part"
 done
 echo ""
+if [ "$CLI_ONLY" -eq 1 ]; then
+    for _part in $EVERYTHING; do
+        cp "$TMPDIR_WORK/$_part" "$PREFIX/.$_part.new" || { rm -f "$PREFIX/.$_part.new"; cannot "$_part could not be copied."; }
+    done
+    for _part in $EVERYTHING; do
+        mv -f "$PREFIX/.$_part.new" "$PREFIX/$_part"
+        echo "Installed: $PREFIX/$_part"
+    done
+else
+    VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST_PATH" | head -n 1)"
+    case "$VERSION" in ""|.*|*[!A-Za-z0-9._-]*) cannot "The list has no usable version." ;; esac
+    mkdir -p "$RELEASES" 2>/dev/null && [ -w "$RELEASES" ] || cannot "$RELEASES cannot be written."
+    _new="$RELEASES/.new-$$"
+    trap 'rm -rf "$TMPDIR_WORK" "$_new"' EXIT HUP INT TERM
+    mkdir "$_new" || cannot "$_new could not be made."
+    for _part in $EVERYTHING; do
+        cp "$TMPDIR_WORK/$_part" "$_new/$_part" || cannot "$_part could not be copied."
+    done
+    cp "$MANIFEST_PATH" "$_new/list.json" || cannot "The list could not be copied."
+    # The same version once more: programs that run keep their files, the folder is a new one.
+    _dir="$RELEASES/$VERSION"
+    [ ! -e "$_dir" ] || _dir="$_dir-$(date -u +%Y%m%dT%H%M%SZ)"
+    mv "$_new" "$_dir" || cannot "$_dir could not be made."
+    if [ -e "$RELEASES/current" ]; then
+        ln -sfn "$(readlink "$RELEASES/current")" "$RELEASES/previous"
+    fi
+    ln -sfn "$_dir" "$RELEASES/current"
+    for _part in $EVERYTHING; do
+        rm -f "$PREFIX/.$_part.new"
+        ln -s "$RELEASES/current/$_part" "$PREFIX/.$_part.new" && mv -f "$PREFIX/.$_part.new" "$PREFIX/$_part"
+    done
+    echo "Installed version $VERSION in $_dir"
+fi
+echo ""
 
-# Check whether PREFIX is on PATH and advise if not.
+# For people who never open a shell profile: write the line for them, once, and
+# say so. Fails for a shell this does not know.
+add_prefix_to_path() {
+    case "${SHELL:-}" in
+        */bash) _rc="$HOME/.bashrc" ;;
+        */zsh)  _rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        *) return 1 ;;
+    esac
+    # Only a path that needs no quoting inside double quotes.
+    case "$PREFIX" in
+        *[!A-Za-z0-9/._\ -]*) return 1 ;;
+    esac
+    _line="export PATH=\"$PREFIX:\$PATH\" # added by the Enscrive installer"
+    if ! grep -qsxF "$_line" "$_rc"; then
+        printf '\n%s\n' "$_line" >> "$_rc" || return 1
+    fi
+    echo "Added $PREFIX to your PATH in $_rc. It counts in every terminal you open from now on."
+    echo ""
+}
+
 case ":$PATH:" in
-    *":$PREFIX:"*)
-        echo "enscrive is ready.  Run: enscrive --version"
-        ;;
+    *":$PREFIX:"*) ;;
     *)
-        echo "NOTE: $PREFIX is not on your PATH."
-        echo "Add it to your shell profile, then run 'enscrive --version':"
-        echo ""
-        echo "  For bash:   echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
-        echo "  For zsh:    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
-        echo ""
+        if [ "$CLI_ONLY" -eq 1 ] || [ "$MODIFY_PATH" -eq 0 ] || ! add_prefix_to_path; then
+            echo "NOTE: $PREFIX is not on your PATH."
+            echo "Add it to your shell profile, then run 'enscrive --version':"
+            echo ""
+            echo "  For bash:   echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+            echo "  For zsh:    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+            echo ""
+        fi
         ;;
 esac
 
-echo "Next steps:"
-echo "  enscrive init --mode self-managed # fetch service stack + run locally (supported today)"
-echo "  enscrive init --mode managed      # api.enscrive.io (pre-launch — not yet accepting connections)"
-if [ "$SUITE" -eq 1 ]; then
-    echo "  enscrive studio                   # launch Unified Enscrive Studio (Developer / Canvas / Code / Docs)"
-    echo "  Workstation suite installed: $STAGED_BINARIES"
+if [ "$CLI_ONLY" -eq 1 ]; then
+    echo "Next steps:"
+    echo "  enscrive init --mode self-managed # fetch service stack + run locally (supported today)"
+    echo "  enscrive init --mode managed      # api.enscrive.io (pre-launch — not yet accepting connections)"
+else
+    # The program says itself whether Studio is among the programs of the desktop now.
+    "$PREFIX/enscrive-canvas" menu add || true
+    echo "Open Enscrive Studio from your programs, or type in a new terminal: enscrive studio"
 fi
 echo ""
 # Docs home for the public CLI (PUBLIC-CLI-DOCS proposal §4, venue B).

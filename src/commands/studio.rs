@@ -5,7 +5,7 @@
 //! launch, local server probing/startup, and headless Pure-Rust WASM URL
 //! fallback. When `enscrive-canvas` is not on `PATH` (or when `--url` targets a
 //! remote/HTTPS Studio API), falls back directly to `enscrive-studio` and, if
-//! neither binary is installed, prints the one-line workstation `--suite`
+//! neither binary is installed, prints the one-line
 //! install command and exits non-zero cleanly.
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -20,9 +20,9 @@ pub const DEFAULT_STUDIO_URL: &str = "http://127.0.0.1:4173";
 /// Default local Studio server port when `--url` matches loopback default.
 const DEFAULT_STUDIO_PORT: u16 = 4173;
 
-/// One-line workstation suite installer command shown when Studio binaries are absent.
+/// The installer, which brings Studio: shown when Studio binaries are absent.
 pub const SUITE_INSTALL_COMMAND: &str =
-    "curl -fsSL https://install.enscrive.io/dev/install.sh | sh -s -- --suite";
+    "curl -fsSL https://install.enscrive.io/install.sh | sh";
 
 /// Initial Studio workspace slice.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -368,8 +368,7 @@ pub fn find_companion_binary(name: &str) -> Option<PathBuf> {
 pub fn format_missing_studio_error() -> String {
     format!(
         concat!(
-            "enscrive studio: neither `enscrive-canvas` nor `enscrive-studio` was found on PATH.\n\n",
-            "Install the full Enscrive workstation suite with:\n\n",
+            "Enscrive Studio is not installed on this computer. This line brings it:\n\n",
             "  {install}\n",
         ),
         install = SUITE_INSTALL_COMMAND,
