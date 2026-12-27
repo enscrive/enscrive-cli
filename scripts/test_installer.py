@@ -132,6 +132,16 @@ def _make_clean_bin_dir(tmp_dir: Path, *, cosign_exit: int | None) -> str:
     return str(bin_dir)
 
 
+def _with_details(proc: subprocess.CompletedProcess[str]) -> subprocess.CompletedProcess[str]:
+    """What the installer kept when it failed, behind what it said."""
+    lines = proc.stderr.splitlines()
+    if lines and lines[-1].startswith("Details: "):
+        kept = Path(lines[-1].removeprefix("Details: "))
+        proc.stderr += kept.read_text(encoding="utf-8")
+        kept.unlink()
+    return proc
+
+
 class LocalModeInstallerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="test-installer-"))
@@ -154,14 +164,14 @@ class LocalModeInstallerTests(unittest.TestCase):
         }
         if env_extra:
             env.update(env_extra)
-        return subprocess.run(
+        return _with_details(subprocess.run(
             ["sh", str(INSTALL_SH), "--cli-only", *args],
             env=env,
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
-        )
+        ))
 
     def _github_serves(self, cosign: bytes | None) -> None:
         """The installer's curl gets `cosign` from GitHub, or a failed download for None.
@@ -200,17 +210,19 @@ class LocalModeInstallerTests(unittest.TestCase):
             sh = self.tmp / f"{name}.sh"
             sh.write_text(script if pinned is None else script.replace(pin, _sha256_bytes(pinned)))
             prefix = self.tmp / name
-            proc = subprocess.run(
+            proc = _with_details(subprocess.run(
                 ["sh", str(sh), "--cli-only", f"--target={TEST_TARGET}", f"--prefix={prefix}",
                  f"--manifest-url={base}/latest.json"],
                 env={"PATH": str(self.tmp / "bin"), "HOME": str(self.tmp / "home"), "LC_ALL": "C"},
-                capture_output=True, text=True, timeout=30, check=False)
+                capture_output=True, text=True, timeout=30, check=False))
             return proc, prefix
 
-        good = b"#!/bin/sh\necho fetched cosign ran\nexit 0\n"
+        ran = self.tmp / "ran"
+        good = f"#!/bin/sh\necho fetched cosign ran >> '{ran}'\nexit 0\n".encode()
         proc, prefix = install("good", good, good)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("fetched cosign ran", proc.stdout)
+        self.assertIn("fetched cosign ran", ran.read_text())
+        ran.unlink()
         self.assertEqual((prefix / "cosign").read_bytes(), good)
         self.assertTrue((prefix / "enscrive").exists())
 
@@ -218,7 +230,7 @@ class LocalModeInstallerTests(unittest.TestCase):
         proc, prefix = install("wrong-bytes", good, None)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("does not match its pinned SHA256", proc.stderr)
-        self.assertNotIn("fetched cosign ran", proc.stdout + proc.stderr)
+        self.assertFalse(ran.exists())
         self.assertFalse(prefix.exists())
 
         # The fetched one verifies for real: its refusal stops the install.
@@ -258,7 +270,7 @@ class LocalModeInstallerTests(unittest.TestCase):
         self.assertTrue(installed.is_file())
         self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
         self.assertEqual(installed.read_bytes(), self.fixture_binary)
-        self.assertIn("SHA256 OK.", proc.stdout)
+        self.assertIn("The enscrive program: downloaded, checksum checked, signature not", proc.stdout)
         self.assertIn("--local mode active", proc.stderr)
         self.assertNotIn("stub cosign invoked", proc.stderr)
         self.assertIn("/latest.json", hits)
@@ -877,14 +889,18 @@ class WholeInstallerTests(unittest.TestCase):
             "LC_ALL": "C",
             "SHELL": shell,
         }
-        return subprocess.run(
+        return _with_details(subprocess.run(
             ["sh", str(script), *args],
             env=env,
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
-        )
+        ))
+
+    def _of(self, version: str) -> dict[str, bytes]:
+        """Programs that differ from those of any other version."""
+        return {name: data + f"# {version}\n".encode() for name, data in self.fixtures.items()}
 
     def _serve(self, *, leave_out: str = "", version: str = "v1", wrong: str = "", elsewhere: str = "",
                fixtures: dict[str, bytes] | None = None, indent: int | None = None, archive: bytes | None = None):
@@ -1002,7 +1018,8 @@ class WholeInstallerTests(unittest.TestCase):
         for name in self.fixtures:
             self.assertEqual((prefix / name).read_bytes(), newer[name])
             self.assertEqual((releases / "previous" / name).read_bytes(), self.fixtures[name])
-        # The same version once more is a folder of its own: what runs keeps its files.
+        # The same version, but a file was damaged: it is brought again, into a folder of its own, so what runs keeps its files.
+        (releases / "v2" / "enscrive-docs").write_text("damaged")
         proc, _ = self._install(self._serve(version="v2", fixtures=newer)[0])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotEqual((releases / "current").resolve(), releases / "v2")
@@ -1013,7 +1030,8 @@ class WholeInstallerTests(unittest.TestCase):
         pin = "ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
         source = INSTALL_SH.read_text()
         self.assertEqual(source.count(pin), 1)
-        bytes_of = [f"#!/bin/sh\necho verified by {n}\nexit 0\n".encode() for n in (1, 2)]
+        ran = self.tmp / "verified"
+        bytes_of = [f"#!/bin/sh\necho by {n} >> '{ran}'\nexit 0\n".encode() for n in (1, 2)]
         scripts, served = [], []
         for n, data in enumerate(bytes_of):
             scripts.append(self.tmp / f"install-{n}.sh")
@@ -1023,21 +1041,22 @@ class WholeInstallerTests(unittest.TestCase):
         bin_ = self.tmp / "home" / ".local" / "bin"
 
         def go(version: str, *args: str, pinned: int = 0, on_path: bool = True, own: str | None = None):
-            manifest, _ = self._serve(version=version)
+            ran.write_text("")
+            manifest, _ = self._serve(version=version, fixtures=self._of(version))
             proc, _ = self._install(manifest, *args, cosign=own, script=scripts[pinned], github=served[pinned],
                                     path_too=(str(bin_),) if on_path else ())
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue((bin_ / "cosign").is_symlink(), version)
             self.assertEqual((bin_ / "cosign").read_bytes(), bytes_of[pinned], version)
-            return proc
+            return ran.read_text().split()[1::2]
 
         def asked(n: int) -> int:
             log = Path(f"{served[n]}.asked")
             return len(log.read_text().splitlines()) if log.exists() else 0
 
         for version in ("v1", "v2", "v3", "v4", "v5"):
-            self.assertIn("verified by 1", go(version).stdout)
-        go("v5")
+            self.assertEqual(go(version), ["1"] * 6)
+        self.assertEqual(go("v5"), [])  # nothing is new
         go("v6", on_path=False)
         go("v7", "--local")
         go("v8", "--insecure")
@@ -1046,7 +1065,7 @@ class WholeInstallerTests(unittest.TestCase):
         self.assertEqual(asked(0), 1)
         # The same folder by another name: /home is a link on some systems, and `enscrive update` knows the real one.
         (self.tmp / "linked").symlink_to(self.tmp / "home")
-        manifest, _ = self._serve(version="v9b")
+        manifest, _ = self._serve(version="v9b", fixtures=self._of("v9b"))
         proc, _ = self._install(manifest, cosign=None, script=scripts[0], github=served[0], path_too=(str(bin_),),
                                 prefix=self.tmp / "linked" / ".local" / "bin")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1054,18 +1073,17 @@ class WholeInstallerTests(unittest.TestCase):
         go("v9c")
         self.assertEqual(asked(0), 1)
         # A newer installer trusts another cosign, and so does not run the one it finds.
-        proc = go("v10", pinned=1)
-        self.assertNotIn("verified by 1", proc.stdout)
+        self.assertEqual(go("v10", pinned=1), ["2"] * 6)
         go("v11", pinned=1)
         self.assertEqual(asked(1), 1)
         # Something else was put into its place on the disk: it is not run, and is replaced.
-        (bin_ / "cosign").resolve().write_text("#!/bin/sh\necho planted\nexit 0\n")
-        self.assertNotIn("planted", go("v12", pinned=1).stdout)
+        (bin_ / "cosign").resolve().write_text(f"#!/bin/sh\necho by planted >> '{ran}'\nexit 0\n")
+        self.assertEqual(go("v12", pinned=1), ["2"] * 6)
         self.assertEqual(asked(1), 2)
 
     def test_a_cosign_of_the_machine_is_kept_and_none_is_brought(self):
         for version in ("v1", "v2", "v3"):
-            manifest, _ = self._serve(version=version)
+            manifest, _ = self._serve(version=version, fixtures=self._of(version))
             proc, prefix = self._install(manifest)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertFalse(os.path.lexists(prefix / "cosign"))
@@ -1083,6 +1101,85 @@ class WholeInstallerTests(unittest.TestCase):
         proc, prefix = self._install(manifest, omit_tools={"curl", "python3", "jq"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((prefix / "enscrive-studio").read_bytes(), self.fixtures["enscrive-studio"])
+        self.assertIn("About 1 MB to download.", proc.stdout)
+
+    def test_what_a_person_reads(self):
+        """From the first line to the last, and nothing else."""
+        manifest, _ = self._serve()
+        proc, prefix = self._install(manifest)
+        folder = prefix.parent / "share" / "enscrive" / "studio-releases" / "v1"
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(proc.stdout.splitlines(), [
+            "Installing Enscrive for Linux on Intel or AMD.",
+            "About 1 MB to download.",
+            "The enscrive program: downloaded, signature checked",
+            "Enscrive Studio: downloaded, signature checked",
+            "Enscrive Code: downloaded, signature checked",
+            "Enscrive Docs: downloaded, signature checked",
+            "",
+            "in the menu",
+            "Open Enscrive Studio from your programs, or type in a new terminal: enscrive studio",
+            "",
+            f"Added {prefix} to your PATH in {self.tmp}/home/.bashrc. It counts in every terminal you open from now on.",
+            "",
+            "Docs: https://enscrive.io/docs",
+            "",
+            f"  version v1, in {folder}",
+        ])
+
+    def test_the_size_counts_a_cosign_that_has_to_come_too(self):
+        big = dict(self.fixtures)
+        big["enscrive-canvas"] += b"#" * 2_400_000
+        manifest, _ = self._serve(fixtures=big)
+        self.assertIn("\nAbout 3 MB to download.\n", self._install(manifest)[0].stdout)
+        never = self.tmp / "never"
+        proc, _ = self._install(self._serve(fixtures=self._of("v2"))[0], cosign=None, github=never)
+        self.assertIn("\nAbout 141 MB to download.\n", proc.stdout)
+
+    def test_the_second_run_downloads_and_changes_nothing(self):
+        def state(root: Path):
+            return sorted((str(p), p.lstat().st_mtime_ns) for p in root.rglob("*"))
+
+        self._install(self._serve(version="v1")[0])
+        before = state(self.tmp / "home")
+        # The list has a new version, for a program that is not installed here.
+        manifest, hits = self._serve(version="v2")
+        proc, prefix = self._install(manifest)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertEqual(proc.stdout, "Installing Enscrive for Linux on Intel or AMD.\nYou have the newest version, v1. Nothing was changed.\n")
+        self.assertEqual(hits, ["/latest.json"])
+        self.assertEqual(state(self.tmp / "home"), before)
+        # What was installed without a check of its signature does not count, and neither does what is gone.
+        for spoil in (lambda: (prefix / "enscrive-code").unlink(),
+                      lambda: (prefix / "cosign").symlink_to(self.tmp / "nothing"),
+                      lambda: self._install(self._serve(version="v3", fixtures=self._of("v3"))[0], "--insecure")):
+            spoil()
+            fixtures = self._of("v3") if (prefix / "enscrive").read_bytes() != self.fixtures["enscrive"] else None
+            manifest, hits = self._serve(version="v3" if fixtures else "v1", fixtures=fixtures)
+            proc, _ = self._install(manifest)
+            self.assertIn("/enscrive-code", hits)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            (prefix / "cosign").unlink(missing_ok=True)
+
+    def test_a_failure_says_what_happened_what_to_do_and_where_the_details_are(self):
+        manifest, _ = self._serve(wrong="enscrive-docs")
+        proc, prefix = self._install(manifest)
+        said = proc.stderr.splitlines()
+        self.assertEqual(said[:3], [
+            "",
+            "Enscrive Docs did not arrive as it was published. Nothing was installed.",
+            "Run the same line again. If it says this again, do not install it another way: tell Enscrive, and send the details.",
+        ])
+        self.assertRegex(said[3], r"^Details: /\S+/enscrive-install-\w+$")
+        self.assertIn("error: SHA256 mismatch for enscrive-docs", said)
+        self.assertNotIn("Enscrive Docs: downloaded", proc.stdout)
+        # A stop that nobody foresaw is not silent either.
+        broken = self.tmp / "broken.sh"
+        source = INSTALL_SH.read_text()
+        self.assertEqual(source.count('    _bin_tmp="$TMPDIR_WORK/$_bin"\n'), 1)
+        broken.write_text(source.replace('    _bin_tmp="$TMPDIR_WORK/$_bin"\n', '    _bin_tmp="$TMPDIR_WORK/$_bin"\n    false\n'))
+        proc, prefix = self._install(self._serve()[0], script=broken)
+        self._nothing_changed(proc, prefix, "The installation stopped. Nothing was installed.")
 
     def test_what_is_missing_is_named_with_the_line_that_repairs_it(self):
         manifest, hits = self._serve()
@@ -1113,9 +1210,8 @@ class WholeInstallerTests(unittest.TestCase):
 
     def test_the_path_is_added_once_and_studio_is_in_the_menu(self):
         prefix = self.tmp / "home" / "my bin"
-        manifest, _ = self._serve()
-        for _ in range(2):
-            proc, _ = self._install(manifest, prefix=prefix)
+        for version in ("v1", "v2"):
+            proc, _ = self._install(self._serve(version=version, fixtures=self._of(version))[0], prefix=prefix)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertNotIn("NOTE:", proc.stdout)
             self.assertIn("in the menu", proc.stdout)
@@ -1129,7 +1225,7 @@ class WholeInstallerTests(unittest.TestCase):
 
     def test_the_profile_is_left_alone_when_asked_or_unknown(self):
         for shell, extra in (("/bin/bash", ("--no-modify-path",)), ("/usr/bin/fish", ())):
-            proc, _ = self._install(self._serve()[0], *extra, shell=shell)
+            proc, _ = self._install(self._serve(fixtures=self._of(shell))[0], *extra, shell=shell)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("NOTE:", proc.stdout)
             self.assertEqual([p.name for p in (self.tmp / "home").iterdir()], [".local"])
