@@ -43,7 +43,7 @@
 #   --manifest-url=<url>  Override manifest URL (used by smoke tests and CI)
 #   --suite               Also install any available workstation companion binaries
 #                         listed in the manifest (enscrive-code, enscrive-canvas,
-#                         enscrive-studio, enscrive-docs), enforcing mandatory
+#                         enscrive-studio, enscrive-sessiond, enscrive-docs), enforcing mandatory
 #                         SHA-256 + Fulcio/Rekor cosign .bundle verification on
 #                         every binary identically to enscrive
 #   --local               Accept an unsigned locally built binary ONLY when the
@@ -89,7 +89,7 @@ TARGET_OVERRIDE=""
 INSECURE=0
 LOCAL=0
 SUITE=0
-SUITE_COMPANIONS="enscrive-code enscrive-canvas enscrive-studio enscrive-docs"
+SUITE_COMPANIONS="enscrive-code enscrive-canvas enscrive-studio enscrive-sessiond enscrive-docs"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -112,7 +112,7 @@ Options:
   --manifest-url=<url>  Override manifest URL (for testing/CI)
   --suite               Also install available workstation companion binaries
                         from the manifest (enscrive-code, enscrive-canvas,
-                        enscrive-studio, enscrive-docs) with mandatory SHA-256
+                        enscrive-studio, enscrive-sessiond, enscrive-docs) with mandatory SHA-256
                         and Fulcio/Rekor cosign verification on every binary
   --local               Accept an unsigned locally built binary ONLY when the
                         manifest URL host is strictly localhost, 127.0.0.1, or
@@ -454,7 +454,7 @@ cosign_identity_for_binary() {
         enscrive-code)
             printf '%s' '^https://github\.com/enscrive/enscrive-code/\.github/workflows/release\.yml@refs/tags/'
             ;;
-        enscrive-canvas|enscrive-studio)
+        enscrive-canvas|enscrive-studio|enscrive-sessiond)
             printf '%s' '^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/'
             ;;
         enscrive-docs)

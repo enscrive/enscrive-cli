@@ -820,6 +820,7 @@ class SuiteModeInstallerTests(unittest.TestCase):
             "enscrive-code": b"#!/bin/sh\necho 'enscrive-code companion'\n",
             "enscrive-canvas": b"#!/bin/sh\necho 'enscrive-canvas companion'\n",
             "enscrive-studio": b"#!/bin/sh\necho 'enscrive-studio companion'\n",
+            "enscrive-sessiond": b"#!/bin/sh\necho 'enscrive-sessiond companion'\n",
             "enscrive-docs": b"#!/bin/sh\necho 'enscrive-docs companion'\n",
         }
         self.shas = {k: _sha256_bytes(v) for k, v in self.fixtures.items()}
@@ -884,7 +885,7 @@ class SuiteModeInstallerTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertTrue((prefix / "enscrive").is_file())
-        for comp in ("enscrive-code", "enscrive-canvas", "enscrive-studio", "enscrive-docs"):
+        for comp in ("enscrive-code", "enscrive-canvas", "enscrive-studio", "enscrive-sessiond", "enscrive-docs"):
             self.assertFalse((prefix / comp).exists())
             self.assertNotIn(f"/{comp}", hits)
 
@@ -927,10 +928,11 @@ class SuiteModeInstallerTests(unittest.TestCase):
             self.assertIn(f"/{name}.bundle", hits)
 
         calls = cosign_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(calls), 5, f"expected 5 cosign calls, got:\n{calls}")
+        self.assertEqual(len(calls), 6, f"expected 6 cosign calls, got:\n{calls}")
         expected_identities = [
             r"^https://github\.com/enscrive/enscrive-cli/\.github/workflows/release\.yml@refs/tags/",
             r"^https://github\.com/enscrive/enscrive-code/\.github/workflows/release\.yml@refs/tags/",
+            r"^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/",
             r"^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/",
             r"^https://github\.com/enscrive/enscrive-canvas/\.github/workflows/release\.yml@refs/tags/",
             r"^https://github\.com/enscrive/enscrive-docs/\.github/workflows/release\.yml@refs/tags/",
