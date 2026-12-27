@@ -150,7 +150,11 @@ require_cmd() {
 # Stop with the one line that repairs it, before anything is fetched.
 need_programs() {
     _missing=""
-    [ "$CLI_ONLY" -eq 1 ] || command -v git >/dev/null 2>&1 || _missing="git"
+    if [ "$CLI_ONLY" -eq 0 ]; then
+        for _p in git tar gzip; do
+            command -v "$_p" >/dev/null 2>&1 || _missing="${_missing:+$_missing }$_p"
+        done
+    fi
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
         _missing="${_missing:+$_missing }curl"
     fi
@@ -161,7 +165,8 @@ need_programs() {
     elif command -v zypper >/dev/null 2>&1; then _how="sudo zypper install $_missing"
     else _how=""
     fi
-    case "$_missing" in *" "*) _what="git and curl" ;; *) _what="$_missing" ;; esac
+    # "git", "git and curl", "git, tar and curl"
+    _what="$(echo "$_missing" | sed 's/ /, /g; s/, \([^,]*\)$/ and \1/')"
     echo "Enscrive needs $_what, which this computer does not have. Nothing was installed." >&2
     if [ -n "$_how" ]; then
         echo "Type this line, then start the installer again:" >&2

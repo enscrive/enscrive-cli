@@ -1009,6 +1009,8 @@ class WholeInstallerTests(unittest.TestCase):
                 ({"git"}, ("apt-get",), "git", "sudo apt install git"),
                 ({"git", "curl", "wget"}, ("dnf",), "git and curl", "sudo dnf install git curl"),
                 ({"curl", "wget"}, ("pacman",), "curl", "sudo pacman -S curl"),
+                ({"tar", "gzip", "git", "curl", "wget"}, ("dnf",), "git, tar, gzip and curl", "sudo dnf install git tar gzip curl"),
+                ({"tar"}, ("dnf",), "tar", "sudo dnf install tar"),
                 ({"git"}, (), "git", None)):
             proc, prefix = self._install(manifest, omit_tools=omit, stubs=managers)
             self._nothing_changed(proc, prefix, f"Enscrive needs {what}, which this computer does not have.")
