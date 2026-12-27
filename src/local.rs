@@ -1130,6 +1130,7 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
         .unwrap_or_else(|| generate_secret(24));
     // OPS-26: made once and kept, like the others; never "admin".
     let grafana_password = read_env_value(&infra_env_path, "GRAFANA_ADMIN_PASSWORD")
+        .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| generate_secret(24));
     // ENS-153 (4b): generate a stable docs API key. Persisted in docs.env so
     // the sidecar reads it as ENSCRIVE_API_KEY on every start. Reading back
@@ -1949,10 +1950,13 @@ fn render_local_compose(
       - "127.0.0.1:{port}:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: "{grafana_password}"
+      GF_SECURITY_ADMIN_PASSWORD: {grafana_password}
     depends_on:
       - loki
-"#
+"#,
+            // It may be one the user wrote into infra.env: `$` is a variable to
+            // compose, and a JSON string is a valid YAML one.
+            grafana_password = Value::from(grafana_password.replace('$', "$$")),
         )
     } else {
         String::new()
@@ -2045,22 +2049,26 @@ services:
     .to_string()
 }
 
-/// The services of a compose file whose ports are open beyond this machine
-/// (OPS-26), in the file's order. Stacks written before the ports were bound
-/// to 127.0.0.1 have all of them open; only `init` rewrites the file.
+/// The services whose ports are open beyond this machine (OPS-26), in the
+/// file's order. Stacks written before the ports were bound to 127.0.0.1 have
+/// all of them open; only `init` rewrites the file.
+///
+/// It reads the file `render_local_compose` writes, of any version, and not
+/// YAML in general: services indented by two spaces, a `ports:` line, and one
+/// `- "[address:]port:port"` per line. A hand-made file in another form (a
+/// flow list, `target:`/`published:`) is not judged, so it never warns wrongly.
 fn services_open_to_the_network(compose: &str) -> Vec<String> {
     let mut open: Vec<String> = Vec::new();
     let (mut service, mut in_ports) = (String::new(), false);
     for line in compose.lines() {
+        let line = line.split(" #").next().unwrap_or_default();
         let text = line.trim();
         if text.is_empty() || text.starts_with('#') {
             continue;
         }
         if let Some(item) = text.strip_prefix("- ") {
-            let mapping = item.trim_matches(|c| c == '"' || c == '\'');
-            let on_this_machine =
-                ["127.", "localhost:", "[::1]:"].iter().any(|host| mapping.starts_with(host));
-            if in_ports && !on_this_machine && !open.contains(&service) {
+            let mapping = item.trim().trim_matches(|c| c == '"' || c == '\'');
+            if in_ports && published_to_the_network(mapping) && !open.contains(&service) {
                 open.push(service.clone());
             }
             continue;
@@ -2071,6 +2079,27 @@ fn services_open_to_the_network(compose: &str) -> Vec<String> {
         }
     }
     open
+}
+
+/// Whether a short port mapping (`[address:][port:]port[/tcp]`) is reachable
+/// from other machines. `false` for anything that is no such mapping.
+fn published_to_the_network(mapping: &str) -> bool {
+    let is_port = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '-');
+    let mapping = mapping.split('/').next().unwrap_or_default();
+    let mut parts = mapping.rsplitn(3, ':');
+    let (container, host_port, address) = (parts.next(), parts.next(), parts.next());
+    if !container.is_some_and(is_port) || !host_port.is_none_or(|p| p.is_empty() || is_port(p)) {
+        return false;
+    }
+    match address {
+        // No address is every address.
+        None => true,
+        Some("localhost") => false,
+        Some(address) => !address
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+    }
 }
 
 /// What `start` says about a stack that is still open, and the command that
@@ -2086,6 +2115,12 @@ fn open_ports_notice(
     if open.is_empty() {
         return None;
     }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    let profile_name = if !profile_name.starts_with('-') && profile_name.chars().all(plain) {
+        profile_name.to_string()
+    } else {
+        format!("'{}'", profile_name.replace('\'', r"'\''"))
+    };
     let enscrive = if is_default {
         "enscrive".to_string()
     } else {
@@ -5605,9 +5640,49 @@ mod tests {
         let other = open_ports_notice("work", false, &local, &old).unwrap();
         assert!(other.contains("run: enscrive --profile work stop && "), "{other}");
         assert!(other.contains(" && enscrive --profile work start\n"), "{other}");
-        // A port somebody opened by hand in one service only, and a volume is no port.
+        let odd = open_ports_notice("it's mine", false, &local, &old).unwrap();
+        assert!(odd.contains(r"--profile 'it'\''s mine' stop"), "{odd}");
+        // A port somebody opened by hand in one service only.
         let one = compose.replace("127.0.0.1:3100:", "0.0.0.0:3100:");
         assert_eq!(services_open_to_the_network(&one), ["loki"]);
+
+        // An emptied entry is no password; one the user chose is kept, and written safely.
+        let infra_path = config_dir.join("infra.env");
+        let infra = std::fs::read_to_string(&infra_path).unwrap();
+        for (entry, wanted) in [("", None), ("a\"b\\c$d", Some(r#"PASSWORD: "a\"b\\c$$d""#))] {
+            let line = |value: &str| format!("GRAFANA_ADMIN_PASSWORD={value}\n");
+            std::fs::write(&infra_path, infra.replace(&line(&password), &line(entry))).unwrap();
+            init_prepared_fixture(options()).await.unwrap();
+            let now = read_env_value(&infra_path, "GRAFANA_ADMIN_PASSWORD").unwrap();
+            let compose = std::fs::read_to_string(config_dir.join("docker-compose.yml")).unwrap();
+            match wanted {
+                None => assert!(now.len() == 24 && now != password),
+                Some(wanted) => {
+                    assert_eq!(now, entry);
+                    assert!(compose.contains(wanted), "{wanted}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ops26_which_mappings_are_open() {
+        for open in [
+            "5432", "5432:5432", "5432:5432/tcp", ":5432:5432", "0.0.0.0:5432:5432", "[::]:5432:5432",
+            "192.168.1.4:5432:5432", "127.foo:5432:5432", "127.0.0.1.example.com:5432:5432",
+        ] {
+            assert!(published_to_the_network(open), "{open}");
+        }
+        for closed in [
+            "127.0.0.1:5432:5432", "127.0.0.2:5432:5432/tcp", "127.0.0.1::5432", "[::1]:5432:5432",
+            "localhost:5432:5432", "target: 5432", "/data:/var/lib:Z", "loki",
+        ] {
+            assert!(!published_to_the_network(closed), "{closed}");
+        }
+        let file = "services:\n  one:\n    ports: # the database\n      -   '5432:5432'  # open\n    \
+                    expose:\n      - \"1\"\n  two:\n    volumes:\n      - \"1:2\"\n    ports:\n      \
+                    - target: 5432\n        host_ip: 127.0.0.1\n";
+        assert_eq!(services_open_to_the_network(file), ["one"]);
     }
 
     #[allow(clippy::await_holding_lock)]
