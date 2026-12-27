@@ -1248,6 +1248,7 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
         &leptos_output_name,
     ))?;
     prepared.developer().refresh(&mut developer_doc);
+    name_vector_store(&mut embed_doc, &mut developer_doc);
     developer_doc.write(&developer_env_path)?;
     observe_doc.merge_rendered(&render_observe_env(
         &local,
@@ -1396,6 +1397,7 @@ pub async fn start(opts: StartOptions) -> Result<Value, String> {
     prepared.developer().refresh(&mut developer_doc);
     prepared.observe().refresh(&mut observe_doc);
     prepared.embed().refresh(&mut embed_doc);
+    name_vector_store(&mut embed_doc, &mut developer_doc);
     developer_doc.write(Path::new(&local.developer_env_file))?;
     observe_doc.write(Path::new(&local.observe_env_file))?;
     embed_doc.write(Path::new(&local.embed_env_file))?;
@@ -2334,6 +2336,25 @@ fn render_observe_env(
     )
 }
 
+/// DEV-59: both services are told by name which vector store holds the texts,
+/// instead of each falling back to a default of its own. If such a default ever
+/// changed, a customer's search would find nothing after an update.
+///
+/// An installation keeps the store it has. That is LanceDB only where embed's
+/// own file says so; embed takes everything else, also nothing, for Qdrant,
+/// the store this stack starts. Developer follows embed.
+fn name_vector_store(embed: &mut EnvDocument, developer: &mut EnvDocument) {
+    let named = embed.entries().into_iter().rev().find(|(name, _)| name == VECTOR_STORE);
+    let store = match named {
+        Some((_, value)) if value == "lancedb" => "lancedb",
+        _ => "qdrant",
+    };
+    embed.replace(VECTOR_STORE, store);
+    developer.replace(VECTOR_STORE, store);
+}
+
+const VECTOR_STORE: &str = "ENSCRIVE_SUBSTRATE_KIND";
+
 // ENS-3054 (D2, D6): embed needs the *developer*-owned Postgres database to
 // boot ("connecting governor PgPool to developer DB" / "PgDocumentStore
 // (reading developer-owned chunks table)" in its own logs) — CATALOG_DB_URL
@@ -3069,6 +3090,7 @@ async fn synthesize_local_esm_vaults(
             "ENSCRIVE_DOCS_UPSTREAM_PORT",
             "STACK_ID",
             "DEPLOYMENT_MODE",
+            VECTOR_STORE,
             "ENSCRIVE_ENVIRONMENT",
             "CLOUD_PROVIDER",
             "PROVIDER_REGION",
@@ -5723,6 +5745,14 @@ mod tests {
         let developer_env = config_dir.join("developer.env");
         let observe_env = config_dir.join("observe.env");
 
+        // DEV-59: the vector store is named, and a choice made by hand stays.
+        let embed_env = config_dir.join("embed.env");
+        for file in [&embed_env, &developer_env] {
+            assert_eq!(read_env_value(file, VECTOR_STORE).as_deref(), Some("qdrant"));
+        }
+        let text = std::fs::read_to_string(&embed_env).unwrap();
+        std::fs::write(&embed_env, text.replace("ENSCRIVE_SUBSTRATE_KIND=qdrant", "ENSCRIVE_SUBSTRATE_KIND=lancedb")).unwrap();
+
         let original_postgres_password = read_env_value(&infra_env, "POSTGRES_PASSWORD").unwrap();
         let original_hmac_pepper = read_env_value(&developer_env, "HMAC_PEPPER").unwrap();
         let original_aes_key = read_env_value(&developer_env, "AES_KEY").unwrap();
@@ -5768,6 +5798,9 @@ mod tests {
         .await
         .unwrap();
 
+        for file in [&embed_env, &developer_env] {
+            assert_eq!(read_env_value(file, VECTOR_STORE).as_deref(), Some("lancedb"), "init again keeps the store");
+        }
         assert_eq!(
             read_env_value(&infra_env, "POSTGRES_PASSWORD").unwrap(),
             original_postgres_password
@@ -6038,6 +6071,34 @@ mod tests {
     // A test here failing means a real clean install will fail the same
     // way — these are what should have existed before D2/D5/D6/D10 shipped.
     // --------------------------------------------------------------------
+
+    /// DEV-59: an installation keeps the vector store it has, and both services
+    /// are told the same one.
+    #[test]
+    fn dev59_an_installation_keeps_its_vector_store() {
+        let named = |embed: &str, developer: &str| {
+            let mut embed = EnvDocument::parse(embed).unwrap();
+            let mut developer = EnvDocument::parse(developer).unwrap();
+            name_vector_store(&mut embed, &mut developer);
+            let of = |document: &EnvDocument| {
+                let mut values = document.entries();
+                values.retain(|(name, _)| name == VECTOR_STORE);
+                assert_eq!(values.len(), 1, "named once");
+                values.remove(0).1
+            };
+            let (embed, developer) = (of(&embed), of(&developer));
+            assert_eq!(embed, developer, "both services are told the same");
+            embed
+        };
+        // As every installation before this change: nothing named, so Qdrant.
+        assert_eq!(named("QDRANT_API_KEY=x", "HMAC_PEPPER=y"), "qdrant");
+        assert_eq!(named("ENSCRIVE_SUBSTRATE_KIND=qdrant", ""), "qdrant");
+        // Somebody chose LanceDB by hand: the texts are there.
+        assert_eq!(named("ENSCRIVE_SUBSTRATE_KIND=lancedb", ""), "lancedb");
+        assert_eq!(named("ENSCRIVE_SUBSTRATE_KIND=lancedb", "ENSCRIVE_SUBSTRATE_KIND=qdrant"), "lancedb");
+        // Embed takes a word it does not know for Qdrant; say what is true.
+        assert_eq!(named("ENSCRIVE_SUBSTRATE_KIND=lance", "ENSCRIVE_SUBSTRATE_KIND=lancedb"), "qdrant");
+    }
 
     #[test]
     fn render_embed_env_contains_catalog_db_url_for_developer_database() {
