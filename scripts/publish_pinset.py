@@ -111,7 +111,7 @@ def create_manifest(store, key, frozen):
 
 
 def publish(store, signer, frozen, channel, version):
-    if channel not in {"dev", "stage", "prod"}:
+    if channel not in {"dev", "stage", "prod", "public"}:
         raise PublicationError("unknown release channel")
     if not re.fullmatch(r"v[A-Za-z0-9][A-Za-z0-9._-]*", version):
         raise PublicationError("invalid release version path segment")
@@ -121,7 +121,10 @@ def publish(store, signer, frozen, channel, version):
     digest = hashlib.sha256(frozen).hexdigest()
     prefix = f"pinsets/sha256/{digest}"
     manifest_key, bundle_key = f"{prefix}/manifest.json", f"{prefix}/manifest.bundle"
-    pointers = [f"releases/{channel}/{version}/manifest.json", f"releases/{channel}/latest.json"]
+    # The public list is only signed and kept here. What people get changes by a
+    # separate, deliberate step outside this repository, never by a workflow.
+    pointers = [] if channel == "public" else [
+        f"releases/{channel}/{version}/manifest.json", f"releases/{channel}/latest.json"]
     # Snapshot BOTH before any publication. These are compatibility discovery
     # copies, not immutable evidence. CAS detects changes during this attempt.
     previous = {key: store.get(key) for key in pointers}
@@ -161,7 +164,7 @@ def publish(store, signer, frozen, channel, version):
                 raise
     return {"manifest_sha256": digest, "manifest_key": manifest_key,
             "bundle_key": bundle_key, "signer": IDENTITY, "issuer": ISSUER,
-            "stored_pair_verified": True, "discovery_updated": True}
+            "stored_pair_verified": True, "discovery_updated": bool(pointers)}
 
 
 def main():
