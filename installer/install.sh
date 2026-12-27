@@ -41,11 +41,6 @@
 #   --target=<triple>     Override platform detection (e.g. for cross-machine prep)
 #   --prefix=<dir>        Override install directory (default: ~/.local/bin)
 #   --manifest-url=<url>  Override manifest URL (used by smoke tests and CI)
-#   --suite               Also install any available workstation companion binaries
-#                         listed in the manifest (enscrive-code, enscrive-canvas,
-#                         enscrive-studio, enscrive-docs), enforcing mandatory
-#                         SHA-256 + Fulcio/Rekor cosign .bundle verification on
-#                         every binary identically to enscrive
 #   --local               Accept an unsigned locally built binary ONLY when the
 #                         manifest (and binary) URL host is strictly localhost,
 #                         127.0.0.1, or [::1]. SHA-256 is still verified.
@@ -88,6 +83,8 @@ PREFIX="${ENSCRIVE_INSTALL_PREFIX:-$DEFAULT_PREFIX}"
 TARGET_OVERRIDE=""
 INSECURE=0
 LOCAL=0
+# Studio and its companions are not in the installer yet. --suite works only
+# against a list on this computer, for our tests; it is not offered to anybody.
 SUITE=0
 SUITE_COMPANIONS="enscrive-code enscrive-canvas enscrive-studio enscrive-docs"
 
@@ -110,10 +107,6 @@ Options:
   --target=<triple>     Override platform detection
   --prefix=<dir>        Install directory (default: ~/.local/bin)
   --manifest-url=<url>  Override manifest URL (for testing/CI)
-  --suite               Also install available workstation companion binaries
-                        from the manifest (enscrive-code, enscrive-canvas,
-                        enscrive-studio, enscrive-docs) with mandatory SHA-256
-                        and Fulcio/Rekor cosign verification on every binary
   --local               Accept an unsigned locally built binary ONLY when the
                         manifest URL host is strictly localhost, 127.0.0.1, or
                         [::1] (SHA-256 checksum is still verified)
@@ -672,6 +665,16 @@ stage_and_verify_binary() {
             ;;
     esac
 }
+
+# ---------------------------------------------------------------------------
+# --suite is unknown unless the list is on this computer (see SUITE above)
+# ---------------------------------------------------------------------------
+if [ "$SUITE" -eq 1 ]; then
+    case "$MANIFEST_URL" in
+        file://*) ;;
+        *) is_localhost_url "$MANIFEST_URL" || { echo "Unknown option: --suite" >&2; exit 1; } ;;
+    esac
+fi
 
 # ---------------------------------------------------------------------------
 # --local localhost-only guard (fail closed before any network access)

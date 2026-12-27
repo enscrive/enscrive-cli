@@ -888,6 +888,19 @@ class SuiteModeInstallerTests(unittest.TestCase):
             self.assertFalse((prefix / comp).exists())
             self.assertNotIn(f"/{comp}", hits)
 
+    def test_suite_is_unknown_to_everybody_who_installs_from_the_internet(self):
+        prefix = self.tmp / "nothing"
+        lists = ([], ["--manifest-url=https://install.enscrive.io/releases/dev/latest.json"], ["--manifest-url=http://localhost.example.com/latest.json"])
+        for extra in lists:
+            proc = self._run_with_custom_cosign(["--suite", f"--target={TEST_TARGET}", f"--prefix={prefix}", *extra], cosign_script=None, omit_tools={"curl"})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stderr, "Unknown option: --suite\n")
+            self.assertEqual(proc.stdout, "")
+            self.assertFalse(prefix.exists())
+        usage = self._run_with_custom_cosign(["--help"], cosign_script=None)
+        for word in ("suite", "studio", "canvas"):
+            self.assertNotIn(word, usage.stdout.lower())
+
     def test_suite_cosign_verifies_every_binary_with_per_repo_identity(self):
         routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
         httpd, hits = _start_fixture_server(routes)
