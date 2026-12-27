@@ -547,7 +547,10 @@ COSIGN_SHA256="ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
 
 # The one an installation before this brought. It goes into each new version's folder too:
 # its name in PREFIX leads through `current`, and would lead to nothing there.
-cosign_is_ours() { [ "$(readlink "$PREFIX/cosign" 2>/dev/null)" = "$RELEASES/current/cosign" ]; }
+# By the end of the path: the same folder may have been named another way (/home is a link on some systems).
+cosign_is_ours() {
+    case "$(readlink "$PREFIX/cosign" 2>/dev/null)" in */share/enscrive/studio-releases/current/cosign) ;; *) return 1 ;; esac
+}
 keep_our_cosign() {
     cosign_is_ours && [ -f "$PREFIX/cosign" ] || return 0
     cp "$PREFIX/cosign" "$TMPDIR_WORK/cosign.kept" || return 0

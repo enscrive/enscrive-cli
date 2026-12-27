@@ -1044,6 +1044,15 @@ class WholeInstallerTests(unittest.TestCase):
         # The machine got one of its own meanwhile: ours stays whole beside it.
         go("v9", own="#!/bin/sh\nexit 0\n")
         self.assertEqual(asked(0), 1)
+        # The same folder by another name: /home is a link on some systems, and `enscrive update` knows the real one.
+        (self.tmp / "linked").symlink_to(self.tmp / "home")
+        manifest, _ = self._serve(version="v9b")
+        proc, _ = self._install(manifest, cosign=None, script=scripts[0], github=served[0], path_too=(str(bin_),),
+                                prefix=self.tmp / "linked" / ".local" / "bin")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((bin_ / "cosign").read_bytes(), bytes_of[0])
+        go("v9c")
+        self.assertEqual(asked(0), 1)
         # A newer installer trusts another cosign, and so does not run the one it finds.
         proc = go("v10", pinned=1)
         self.assertNotIn("verified by 1", proc.stdout)
