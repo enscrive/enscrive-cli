@@ -36,6 +36,10 @@ and may select newer channel pins, producing a new pin-set. It is not a retry
 of the same logical aggregate. Conditional creation and bundle reuse apply
 when exact manifest bytes are reused.
 
+With `channel=public` the workflow stops after the signed pair is stored: no
+`releases/public/` object is written and `discovery_updated` is false. What the
+public installer reads is changed by a separate step.
+
 Successful publication records the digest, object keys and fixed signing
 identity in a workflow artifact. The S3 publisher must have read/write access
 to the pin-set prefix; consumers need read access. Missing-key reads must be

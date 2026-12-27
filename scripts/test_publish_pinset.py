@@ -2,7 +2,11 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -142,6 +146,18 @@ class Protocol(unittest.TestCase):
         self.run_publish()
         self.assertEqual(self.store.get(LATEST)[0], FROZEN)
 
+    def test_the_public_list_is_signed_and_kept_but_nothing_points_to_it(self):
+        for before in (None, b"what people get today"):
+            with self.subTest(before=before):
+                self.setUp()
+                if before:
+                    self.store.seed("releases/public/latest.json", before)
+                receipt = p.publish(self.store, self.signer, FROZEN, "public", "v1")
+                self.assertEqual(self.store.writes, [(MANIFEST, True), (BUNDLE, True)])
+                self.assertEqual((self.store.get("releases/public/latest.json") or (None,))[0], before)
+                self.assertTrue(receipt["stored_pair_verified"])
+                self.assertFalse(receipt["discovery_updated"])
+
     def test_dispatch_identity_guard(self):
         env = {"GITHUB_REF": "refs/heads/main", "GITHUB_WORKFLOW_REF": p.WORKFLOW_REF,
                "GITHUB_EVENT_NAME": "workflow_dispatch"}
@@ -183,6 +199,44 @@ class Adapters(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "", "")
         run.side_effect = inspect
         p.Cosign().verify(FROZEN, b"bundle")
+
+
+class PublicList(unittest.TestCase):
+    """manifest.yml with channel=public: named versions, artifacts of dev, Studio only there."""
+
+    WORKFLOW = (Path(__file__).parent.parent / ".github/workflows/manifest.yml").read_text(encoding="utf-8")
+
+    def generate(self, channel, docs=""):
+        code = re.search(r"<<'PYEOF'\n(.*?)\n +PYEOF\n", self.WORKFLOW, re.DOTALL)[1]
+        part = '\nkind = "binary"\npattern = "B"\nplatforms = ["t"]\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "_deploy/channels"
+            folder.mkdir(parents=True)
+            (folder / "roster.toml").write_text(
+                f'[components.enscrive-docs]\nbinary = "enscrive-docs"{part}'
+                f'[components.enscrive-studio]\nbinary = "enscrive-studio"\nchannels = ["public"]{part}')
+            (folder / "dev.toml").write_text('[overrides]\nenscrive-docs = "v1"\n')
+            (folder / "public.toml").write_text('[overrides]\nenscrive-docs = "v2"\nenscrive-studio = "v3"\n')
+            out = Path(tmp) / "config.sh"
+            code = textwrap.dedent(code).replace("/tmp/manifest-work/channel-config.sh", str(out))
+            ran = subprocess.run([sys.executable, "-c", code], cwd=tmp, capture_output=True, text=True,
+                                 env={"CHANNEL": channel, "ENSCRIVE_DOCS_VERSION": docs})
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            return dict(re.findall(r'SOURCE_VERSIONS\["([^"]+)"\]="([^"]+)"', out.read_text()))
+
+    def test_a_part_that_names_its_lists_is_in_no_other(self):
+        self.assertEqual(self.generate("dev"), {"enscrive-docs": "v1"})
+        self.assertEqual(self.generate("public"), {"enscrive-docs": "v2", "enscrive-studio": "v3"})
+
+    def test_the_public_list_takes_no_newest_version_by_itself(self):
+        step = self.WORKFLOW.split("name: Resolve enscrive-docs version", 1)[1].split("- name:", 1)[0]
+        self.assertIn('"${CHANNEL}" == "public"', step)
+        self.assertLess(step.index('"${CHANNEL}" == "public"'), step.index("gh release list"))
+
+    def test_artifacts_of_the_public_list_are_those_of_dev(self):
+        self.assertIn("ARTIFACTS: ${{ inputs.channel == 'public' && 'dev' || inputs.channel }}", self.WORKFLOW)
+        self.assertNotIn("releases/${CHANNEL}/${SRC_VER}", self.WORKFLOW)
+        self.assertNotIn("releases/${CHANNEL}/${ROW_SRC_VER}", self.WORKFLOW)
 
 
 if __name__ == "__main__":
