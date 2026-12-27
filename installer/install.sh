@@ -150,11 +150,15 @@ require_cmd() {
 # Stop with the one line that repairs it, before anything is fetched.
 need_programs() {
     _missing=""
-    if [ "$CLI_ONLY" -eq 0 ]; then
-        for _p in git tar gzip; do
-            command -v "$_p" >/dev/null 2>&1 || _missing="${_missing:+$_missing }$_p"
-        done
+    _needs="git tar gzip"
+    if [ "$CLI_ONLY" -eq 1 ]; then
+        # One plain file; but a cosign that has to come too is packed.
+        _needs="tar gzip"
+        if [ "$INSECURE$LOCAL" != 00 ] || command -v cosign >/dev/null 2>&1; then _needs=""; fi
     fi
+    for _p in $_needs; do
+        command -v "$_p" >/dev/null 2>&1 || _missing="${_missing:+$_missing }$_p"
+    done
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
         _missing="${_missing:+$_missing }curl"
     fi
@@ -182,7 +186,7 @@ name_of() {
         enscrive-canvas|enscrive-studio|enscrive-sessiond) printf 'Enscrive Studio' ;;
         enscrive-code) printf 'Enscrive Code' ;;
         enscrive-docs) printf 'Enscrive Docs' ;;
-        enscrive)      printf 'The enscrive program' ;;
+        enscrive)      printf 'The enscrive command' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
@@ -195,6 +199,34 @@ system_of() {
         x86_64-apple-darwin)       printf 'macOS on Intel' ;;
         *)                         printf '%s' "$1" ;;
     esac
+}
+
+# What a person can do. The details are in the log.
+WRITE_TO="inquire@enscrive.io"
+AGAIN="Run the same line again. If it says this again, please do not install it another way: write to $WRITE_TO and send the details."
+LATER="This is our mistake, not yours. Run the same line again later."
+
+# fail WHAT_HAPPENED WHAT_TO_DO: for the time in which all output goes to the log, which is kept only for this.
+SAID=0
+fail() {
+    SAID=1
+    _kept="$(mktemp "${TMPDIR:-/tmp}/enscrive-install-XXXXXX" 2>/dev/null)" && cp "$LOG" "$_kept" || _kept=""
+    {
+        echo ""
+        echo "$1 Nothing was installed."
+        echo "$2"
+        [ -z "$_kept" ] || echo "Details: $_kept"
+    } >&3
+    exit 1
+}
+# On every way out. A stop that nobody has explained is one of ours, except when the person stopped it.
+leave() {
+    _status=$?
+    trap - EXIT
+    [ "$STAGING" -eq 0 ] || [ "$SAID" -eq 1 ] || [ "$_status" -eq 0 ] || [ "$_status" -eq 130 ] || (fail "The installation stopped." "$LATER") || true
+    rm -rf "$TMPDIR_WORK"
+    [ -z "$_new" ] || rm -rf "$_new"
+    exit "$_status"
 }
 
 # fetch URL FILE: with curl, or with wget where there is no curl.
@@ -398,7 +430,7 @@ extract_binary_field() {
     _manifest="$1"   # path to manifest JSON file
     _binary="$2"     # binary key under binaries (e.g. "enscrive", "enscrive-canvas")
     _target="$3"     # target triple string
-    _field="$4"      # "url" or "sha256"
+    _field="$4"      # "url", "sha256" or "size_bytes"
 
     # Prefer python3 (reliable JSON parsing); then jq; then a brace-aware awk
     # scoped to the exact binaries.<binary> sub-object specifically.
@@ -417,7 +449,7 @@ field    = sys.argv[4]
 try:
     entry = manifest["binaries"][binary]["platforms"][target]
     val = entry[field]
-    if not isinstance(val, str) or not val:
+    if not isinstance(val, (str, int)) or not val:
         raise KeyError(field)
     print(val)
 except (KeyError, TypeError) as e:
@@ -460,6 +492,12 @@ PY
                                 exit
                             }
                         }
+                    }
+                    if (in_target && match($0, "\"" field "\"[[:space:]]*:[[:space:]]*[0-9]+")) {
+                        number = substr($0, RSTART, RLENGTH)
+                        sub(/.*:[[:space:]]*/, "", number)
+                        print number
+                        exit
                     }
                     if (in_target && depth < target_depth) {
                         in_target = 0
@@ -543,6 +581,8 @@ cosign_identity_for_binary() {
 COSIGN="cosign"
 COSIGN_FETCHED=0
 COSIGN_VERSION="v3.1.1"
+# Its own release has the same program packed too (59 MB, not 141). The checksum is that of the program itself.
+COSIGN_BYTES=58751428
 COSIGN_SHA256="ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
 
 # The one an installation before this brought. It goes into each new version's folder too:
@@ -561,19 +601,23 @@ keep_our_cosign() {
     COSIGN_FETCHED=1
 }
 
-fetch_cosign_if_missing() {
-    [ "$COSIGN_FETCHED" -eq 0 ] || return 0
+cosign_is_missing() {
+    [ "$COSIGN_FETCHED" -eq 0 ] || return 1
     # Ours is run only when it has the pinned checksum, so one that was not kept is fetched again.
-    if ! cosign_is_ours && command -v "$COSIGN" >/dev/null 2>&1; then
-        return 0
-    fi
+    cosign_is_ours || ! command -v "$COSIGN" >/dev/null 2>&1
+}
+fetch_cosign_if_missing() {
+    cosign_is_missing || return 0
     [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || return 1
     echo "cosign is not installed; fetching cosign $COSIGN_VERSION to verify signatures ..."
-    fetch "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64" \
-        "$TMPDIR_WORK/cosign" || return 1
+    fetch "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign_${COSIGN_VERSION#v}_x86_64.apk" \
+        "$TMPDIR_WORK/cosign.packed" || return 1
+    # One file by its name, into ours: whatever else the package holds is written nowhere.
+    tar -xzOf "$TMPDIR_WORK/cosign.packed" usr/bin/cosign-linux-amd64 > "$TMPDIR_WORK/cosign" || true
+    rm -f "$TMPDIR_WORK/cosign.packed"
     if [ "$(sha256_file "$TMPDIR_WORK/cosign")" != "$COSIGN_SHA256" ]; then
         echo "error: the downloaded cosign $COSIGN_VERSION does not match its pinned SHA256; it was not run." >&2
-        exit 1
+        fail "cosign, which checks the signatures, did not arrive complete, or not as it was published, and was not run." "$AGAIN"
     fi
     chmod 0755 "$TMPDIR_WORK/cosign"
     COSIGN="$TMPDIR_WORK/cosign"
@@ -595,30 +639,27 @@ stage_and_verify_binary() {
     if [ -z "$_bin_url" ] || [ "$_bin_url" = "error:*" ]; then
         echo "error: could not find binary URL for '$_bin' (target '$TARGET') in manifest" >&2
         echo "       manifest: $MANIFEST_URL" >&2
-        exit 1
+        fail "The list of programs is not complete." "$LATER"
     fi
 
     if [ -z "$_expected_sha" ]; then
         echo "error: could not find sha256 for '$_bin' (target '$TARGET') in manifest" >&2
-        exit 1
+        fail "The list of programs is not complete." "$LATER"
     fi
 
     if [ "$LOCAL" -eq 1 ]; then
         if ! is_localhost_url "$_bin_url"; then
-            echo "" >&2
             echo "error: --local refuses to download an unsigned binary from a non-localhost URL." >&2
             echo "  binary:              $_bin" >&2
             echo "  rejected binary URL: $_bin_url" >&2
             echo "  allowed hosts: localhost, 127.0.0.1, [::1] (http:// or https:// only)" >&2
-            echo "" >&2
-            exit 1
+            fail "--local refuses a non-localhost URL for $_bin: $_bin_url" "The list must name files on this computer."
         fi
     fi
 
     echo "Downloading $_bin ($TARGET) ..."
     if ! fetch "$_bin_url" "$_bin_tmp"; then
-        echo "$(name_of "$_bin") could not be downloaded. Nothing was installed." >&2
-        exit 1
+        fail "$(name_of "$_bin") could not be downloaded." "Check your connection to the internet, then run the same line again."
     fi
 
     # SHA256 verification (mandatory — enforced in ALL modes including --local)
@@ -628,7 +669,7 @@ stage_and_verify_binary() {
         echo "error: SHA256 mismatch for $_bin" >&2
         echo "  expected: $_expected_sha" >&2
         echo "  actual:   $_actual_sha" >&2
-        exit 1
+        fail "$(name_of "$_bin") did not arrive complete, or not as we published it." "$AGAIN"
     fi
     echo "SHA256 OK."
 
@@ -637,50 +678,21 @@ stage_and_verify_binary() {
     _bin_identity="$(cosign_identity_for_binary "$_bin")"
 
     if [ "$INSECURE" -eq 1 ]; then
-        echo "" >&2
-        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-        echo "!! WARNING: --insecure passed. Skipping cosign signature verification. !!" >&2
-        echo "!! The binary ($_bin) about to be installed has NOT been verified      !!" >&2
-        echo "!! against enscrive's release identity via Fulcio/Rekor keyless        !!" >&2
-        echo "!! signing. Only proceed if you understand and accept the risk.        !!" >&2
-        echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!" >&2
-        echo "" >&2
+        echo "--insecure: the signature of $_bin was not checked."
     elif [ "$LOCAL" -eq 1 ]; then
         echo "NOTE: --local mode active for localhost manifest ($MANIFEST_URL); skipping cosign verification for $_bin (SHA256 verified)." >&2
     else
         if ! fetch_cosign_if_missing; then
-            echo "" >&2
-            echo "error: cosign is required to verify this binary's signature but was not found on PATH." >&2
-            echo "" >&2
-            echo "  ENS-82 keyless signing is live for every enscrive release; this" >&2
-            echo "  installer fails closed rather than install an unverified binary from" >&2
-            echo "  a distribution with no WAF (see install.sh header)." >&2
-            echo "" >&2
-            echo "  Install cosign, then re-run this installer:" >&2
-            echo "    https://docs.sigstore.dev/cosign/system_config/installation/" >&2
-            echo "    macOS (Homebrew):  brew install cosign" >&2
-            echo "    Linux:             see the sigstore install docs above for your distro" >&2
-            echo "" >&2
-            echo "  If you explicitly accept the risk of installing an UNVERIFIED binary," >&2
-            echo "  re-run with --insecure. This is NOT recommended." >&2
-            echo "" >&2
-            exit 1
+            echo "error: cosign is required to verify this binary's signature and could not be fetched." >&2
+            fail "The signatures cannot be checked, because cosign is not on this computer and could not be downloaded." \
+                "Check your connection and run the same line again, or install cosign first: https://docs.sigstore.dev/cosign/system_config/installation/"
         fi
 
         echo "Fetching cosign bundle ($_bin) ..."
         if ! fetch "$_bundle_url" "$_bundle_tmp"; then
-            echo "" >&2
+            # Every release has one. Without it nothing is installed.
             echo "error: failed to download cosign bundle: $_bundle_url" >&2
-            echo "" >&2
-            echo "  ENS-82 keyless signing is live; every release is expected to publish a" >&2
-            echo "  .bundle alongside its binary. A missing/unreachable bundle means either" >&2
-            echo "  the release was not signed or the download path is compromised — this" >&2
-            echo "  installer fails closed rather than install an unverified binary." >&2
-            echo "" >&2
-            echo "  If you explicitly accept the risk of installing an UNVERIFIED binary," >&2
-            echo "  re-run with --insecure. This is NOT recommended." >&2
-            echo "" >&2
-            exit 1
+            fail "The signature of $(name_of "$_bin") could not be downloaded." "Check your connection to the internet, then run the same line again."
         fi
 
         echo "Verifying cosign bundle ($_bin) ..."
@@ -689,17 +701,8 @@ stage_and_verify_binary() {
             --certificate-identity-regexp "$_bin_identity" \
             --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
             "$_bin_tmp"; then
-            echo "" >&2
             echo "error: cosign bundle verification FAILED for $_bin." >&2
-            echo "" >&2
-            echo "  The downloaded binary does not match a valid signature from" >&2
-            echo "  Enscrive's pinned GitHub Actions release workflow. This can mean the" >&2
-            echo "  binary was tampered with in transit or at rest. Refusing to install." >&2
-            echo "" >&2
-            echo "  Do not bypass this with --insecure unless you fully understand and" >&2
-            echo "  accept the risk of installing a binary that failed verification." >&2
-            echo "" >&2
-            exit 1
+            fail "$(name_of "$_bin") does not have Enscrive's signature. It may have been changed on its way to you." "$AGAIN"
         fi
         echo "cosign: bundle verified OK."
     fi
@@ -716,7 +719,7 @@ stage_and_verify_binary() {
             # Fail closed on absolute paths or `..` traversal segments inside the tarball.
             _tar_entries="$(tar -tzf "$_archive_tmp")" || {
                 echo "error: failed to inspect archive for $_bin" >&2
-                exit 1
+                fail "$(name_of "$_bin") cannot be unpacked." "$LATER"
             }
             printf '%s\n' "$_tar_entries" | while IFS= read -r _entry; do
                 case "$_entry" in
@@ -725,7 +728,7 @@ stage_and_verify_binary() {
                         exit 1
                         ;;
                 esac
-            done || exit 1
+            done || fail "$(name_of "$_bin") cannot be unpacked safely." "$LATER"
 
             mkdir -p "$_unpack_dir"
             tar -xzf "$_archive_tmp" -C "$_unpack_dir"
@@ -743,7 +746,7 @@ stage_and_verify_binary() {
             fi
             if [ -z "$_extracted" ]; then
                 echo "error: archive for $_bin did not contain a regular '$_bin' executable" >&2
-                exit 1
+                fail "$(name_of "$_bin") cannot be unpacked." "$LATER"
             fi
             mv "$_extracted" "$_bin_tmp"
             echo "Extracted $_bin from verified archive."
@@ -777,24 +780,30 @@ RELEASES="$(dirname "$PREFIX")/share/enscrive/studio-releases"
 # ---------------------------------------------------------------------------
 if [ -n "$TARGET_OVERRIDE" ]; then
     TARGET="$TARGET_OVERRIDE"
-    echo "Target override: $TARGET"
 else
     TARGET="$(detect_target)"
-    echo "Detected platform: $TARGET"
 fi
+[ "$CLI_ONLY" -eq 0 ] || EVERYTHING="enscrive"
+if [ "$CLI_ONLY" -eq 1 ]; then _what="the enscrive command"; else _what="Enscrive"; fi
+echo "Installing $_what for $(system_of "$TARGET")."
 
 # ---------------------------------------------------------------------------
 # Temporary workspace
 # ---------------------------------------------------------------------------
 TMPDIR_WORK="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT HUP INT TERM
+_new=""
+STAGING=0
+trap leave EXIT
+trap 'exit 130' HUP INT TERM
 
 MANIFEST_PATH="$TMPDIR_WORK/latest.json"
+LOG="$TMPDIR_WORK/log"
+exec 3>&2
 
 # ---------------------------------------------------------------------------
 # Fetch manifest
 # ---------------------------------------------------------------------------
-echo "Fetching manifest from $MANIFEST_URL ..."
+echo "$TARGET, list $MANIFEST_URL" > "$LOG"
 fetch "$MANIFEST_URL" "$MANIFEST_PATH" || {
     echo "error: the list of programs could not be downloaded. Nothing was installed." >&2
     exit 1
@@ -804,17 +813,62 @@ fetch "$MANIFEST_URL" "$MANIFEST_PATH" || {
 # Everything or nothing: each part must be in the list, and each is downloaded
 # and verified, BEFORE anything is changed on this computer.
 # ---------------------------------------------------------------------------
-[ "$CLI_ONLY" -eq 0 ] || EVERYTHING="enscrive"
 for _part in $EVERYTHING; do
     if ! manifest_has_binary_target "$MANIFEST_PATH" "$_part" "$TARGET"; then
         echo "$(name_of "$_part") is not available for this computer yet ($(system_of "$TARGET")). Nothing was installed." >&2
         exit 1
     fi
 done
+
+# Is all of it here already, whole and with its signature checked? By its parts: the list gets a new version also for
+# programs that are not installed here.
+is_whole() { [ -x "$PREFIX/$1" ] && grep -qxF "$(sha256_file "$PREFIX/$1") $1" "$RELEASES/current/checked"; }
+is_here() {
+    [ -f "$RELEASES/current/checked" ] && [ -f "$RELEASES/current/list.json" ] || return 1
+    for _part in $EVERYTHING; do
+        _old="$(extract_binary_field "$RELEASES/current/list.json" "$_part" "$TARGET" "sha256" 2>/dev/null)" || return 1
+        [ "$_old" = "$(extract_binary_field "$MANIFEST_PATH" "$_part" "$TARGET" "sha256" 2>/dev/null)" ] || return 1
+        is_whole "$_part" || return 1
+    done
+    # The cosign that was brought belongs to it.
+    ! grep -q ' cosign$' "$RELEASES/current/checked" || is_whole cosign
+}
+version_in() { sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1; }
+if [ "$CLI_ONLY" -eq 0 ] && is_here; then
+    echo "You have the newest version, $(version_in "$RELEASES/current/list.json"). Nothing was changed."
+    exit 0
+fi
+
+if [ "$INSECURE" -eq 1 ]; then
+    echo "WARNING: --insecure: no signature is checked. Whoever can change the download can run programs on this computer." >&2
+    _checked="signature NOT checked"
+elif [ "$LOCAL" -eq 1 ]; then
+    echo "NOTE: --local mode active: files of this computer, no signature is checked." >&2
+    _checked="checksum checked, signature not"
+else
+    _checked="signature checked"
+fi
+
 keep_our_cosign
+_bytes=0
+[ "$INSECURE$LOCAL" != 00 ] || ! cosign_is_missing || _bytes="$COSIGN_BYTES"
 for _part in $EVERYTHING; do
-    stage_and_verify_binary "$_part"
+    _size="$(extract_binary_field "$MANIFEST_PATH" "$_part" "$TARGET" "size_bytes" 2>/dev/null)" || _size=""
+    case "$_size" in ""|*[!0-9]*) _bytes=""; break ;; esac
+    _bytes=$((_bytes + _size))
 done
+[ -z "$_bytes" ] || echo "About $(((_bytes + 999999) / 1000000)) MB to download."
+
+STAGING=1
+_name=""
+for _part in $EVERYTHING; do
+    # Three programs are one thing to a person: said when the last of them is there.
+    [ -z "$_name" ] || [ "$_name" = "$(name_of "$_part")" ] || echo "$_name: downloaded, $_checked"
+    _name="$(name_of "$_part")"
+    stage_and_verify_binary "$_part" >> "$LOG" 2>&1
+done
+echo "$_name: downloaded, $_checked"
+STAGING=0
 [ "$COSIGN_FETCHED" -eq 0 ] || EVERYTHING="$EVERYTHING cosign"
 
 # ---------------------------------------------------------------------------
@@ -829,8 +883,8 @@ for _part in $EVERYTHING; do
     [ ! -d "$PREFIX/$_part" ] || cannot "$PREFIX/$_part is a folder."
     chmod 0755 "$TMPDIR_WORK/$_part"
 done
-echo ""
 if [ "$CLI_ONLY" -eq 1 ]; then
+    echo ""
     for _part in $EVERYTHING; do
         cp "$TMPDIR_WORK/$_part" "$PREFIX/.$_part.new" || { rm -f "$PREFIX/.$_part.new"; cannot "$_part could not be copied."; }
     done
@@ -839,20 +893,23 @@ if [ "$CLI_ONLY" -eq 1 ]; then
         echo "Installed: $PREFIX/$_part"
     done
 else
-    VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST_PATH" | head -n 1)"
+    VERSION="$(version_in "$MANIFEST_PATH")"
     case "$VERSION" in ""|.*|*[!A-Za-z0-9._-]*) cannot "The list has no usable version." ;; esac
     mkdir -p "$RELEASES" 2>/dev/null && [ -w "$RELEASES" ] || cannot "$RELEASES cannot be written."
     _new="$RELEASES/.new-$$"
-    trap 'rm -rf "$TMPDIR_WORK" "$_new"' EXIT HUP INT TERM
     mkdir "$_new" || cannot "$_new could not be made."
     for _part in $EVERYTHING; do
         cp "$TMPDIR_WORK/$_part" "$_new/$_part" || cannot "$_part could not be copied."
     done
     cp "$MANIFEST_PATH" "$_new/list.json" || cannot "The list could not be copied."
+    if [ "$INSECURE$LOCAL" = 00 ]; then
+        for _part in $EVERYTHING; do echo "$(sha256_file "$_new/$_part") $_part"; done > "$_new/checked" || cannot "The checksums could not be written."
+    fi
     # The same version once more: programs that run keep their files, the folder is a new one.
     _dir="$RELEASES/$VERSION"
     [ ! -e "$_dir" ] || _dir="$_dir-$(date -u +%Y%m%dT%H%M%SZ)"
     mv "$_new" "$_dir" || cannot "$_dir could not be made."
+    _new=""
     if [ -e "$RELEASES/current" ]; then
         ln -sfn "$(readlink "$RELEASES/current")" "$RELEASES/previous"
     fi
