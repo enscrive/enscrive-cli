@@ -40,6 +40,7 @@
 # Supported flags:
 #   --target=<triple>     Override platform detection (e.g. for cross-machine prep)
 #   --prefix=<dir>        Override install directory (default: ~/.local/bin)
+#   --no-modify-path      With --suite: leave the shell profile alone
 #   --manifest-url=<url>  Override manifest URL (used by smoke tests and CI)
 #   --suite               Also install any available workstation companion binaries
 #                         listed in the manifest (enscrive-code, enscrive-canvas,
@@ -85,6 +86,7 @@ DEFAULT_MANIFEST_URL="https://install.enscrive.io/releases/dev/latest.json"
 DEFAULT_PREFIX="$HOME/.local/bin"
 MANIFEST_URL="${ENSCRIVE_MANIFEST_URL:-$DEFAULT_MANIFEST_URL}"
 PREFIX="${ENSCRIVE_INSTALL_PREFIX:-$DEFAULT_PREFIX}"
+MODIFY_PATH=1
 TARGET_OVERRIDE=""
 INSECURE=0
 LOCAL=0
@@ -98,6 +100,7 @@ for arg in "$@"; do
     case "$arg" in
         --target=*)   TARGET_OVERRIDE="${arg#--target=}" ;;
         --prefix=*)   PREFIX="${arg#--prefix=}" ;;
+        --no-modify-path) MODIFY_PATH=0 ;;
         --manifest-url=*) MANIFEST_URL="${arg#--manifest-url=}" ;;
         --suite)      SUITE=1 ;;
         --local)      LOCAL=1 ;;
@@ -109,6 +112,7 @@ Usage: install.sh [OPTIONS]
 Options:
   --target=<triple>     Override platform detection
   --prefix=<dir>        Install directory (default: ~/.local/bin)
+  --no-modify-path      With --suite: do not add that directory to your PATH
   --manifest-url=<url>  Override manifest URL (for testing/CI)
   --suite               Also install available workstation companion binaries
                         from the manifest (enscrive-code, enscrive-canvas,
@@ -760,20 +764,52 @@ for _inst_bin in $STAGED_BINARIES; do
 done
 echo ""
 
+# --suite is also for people who never open a shell profile: write the line for
+# them, once, and say so. Fails for a shell this does not know.
+add_prefix_to_path() {
+    case "${SHELL:-}" in
+        */bash) _rc="$HOME/.bashrc" ;;
+        */zsh)  _rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        *) return 1 ;;
+    esac
+    # Only a path that needs no quoting inside double quotes.
+    case "$PREFIX" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$PREFIX" in
+        *[!A-Za-z0-9/._\ -]*) return 1 ;;
+    esac
+    _line="export PATH=\"$PREFIX:\$PATH\" # added by the Enscrive installer"
+    if ! grep -qsxF "$_line" "$_rc"; then
+        printf '\n%s\n' "$_line" >> "$_rc" || return 1
+    fi
+    echo "Added $PREFIX to your PATH in $_rc. It counts in every terminal you open from now on."
+    echo ""
+}
+
 # Check whether PREFIX is on PATH and advise if not.
 case ":$PATH:" in
     *":$PREFIX:"*)
         echo "enscrive is ready.  Run: enscrive --version"
         ;;
     *)
-        echo "NOTE: $PREFIX is not on your PATH."
-        echo "Add it to your shell profile, then run 'enscrive --version':"
-        echo ""
-        echo "  For bash:   echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
-        echo "  For zsh:    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
-        echo ""
+        if [ "$SUITE" -eq 0 ] || [ "$MODIFY_PATH" -eq 0 ] || ! add_prefix_to_path; then
+            echo "NOTE: $PREFIX is not on your PATH."
+            echo "Add it to your shell profile, then run 'enscrive --version':"
+            echo ""
+            echo "  For bash:   echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+            echo "  For zsh:    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc"
+            echo ""
+        fi
         ;;
 esac
+
+# Studio among the programs of the desktop. An older Studio does not know the
+# command; the installation is complete without it.
+if [ "$SUITE" -eq 1 ] && [ -x "$PREFIX/enscrive-canvas" ] && [ -x "$PREFIX/enscrive-studio" ]; then
+    "$PREFIX/enscrive-canvas" menu add 2>/dev/null || true
+fi
 
 echo "Next steps:"
 echo "  enscrive init --mode self-managed # fetch service stack + run locally (supported today)"

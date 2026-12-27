@@ -30,6 +30,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -824,6 +825,7 @@ class SuiteModeInstallerTests(unittest.TestCase):
             "enscrive-docs": b"#!/bin/sh\necho 'enscrive-docs companion'\n",
         }
         self.shas = {k: _sha256_bytes(v) for k, v in self.fixtures.items()}
+        self.extra_env: dict[str, str] = {}
 
     def _run_with_custom_cosign(
         self,
@@ -838,7 +840,7 @@ class SuiteModeInstallerTests(unittest.TestCase):
         required_tools = [
             "sh", "curl", "sha256sum", "shasum", "mktemp", "uname", "rm",
             "mkdir", "cp", "mv", "chmod", "cut", "awk", "python3", "jq", "ls", "cat",
-            "tr", "printf", "tar", "gzip",
+            "tr", "printf", "tar", "gzip", "grep",
         ]
         for tool in required_tools:
             if tool in omit:
@@ -856,6 +858,7 @@ class SuiteModeInstallerTests(unittest.TestCase):
             "PATH": str(bin_dir),
             "HOME": str(self.tmp / "home"),
             "LC_ALL": "C",
+            **self.extra_env,
         }
         return subprocess.run(
             ["sh", str(INSTALL_SH), *args],
@@ -940,6 +943,48 @@ class SuiteModeInstallerTests(unittest.TestCase):
         for call_line, expected_id in zip(calls, expected_identities):
             self.assertIn(expected_id, call_line)
             self.assertIn("https://token.actions.githubusercontent.com", call_line)
+
+    def _suite_with_shell(self, shell: str, *extra: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+        routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
+        httpd, _hits = _start_fixture_server(routes)
+        self.addCleanup(httpd.shutdown)
+        self.addCleanup(httpd.server_close)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        entries = {}
+        said = f"#!/bin/sh\necho \"asked: $*\" >> '{self.tmp}/menu.log'\n".encode()
+        for name, data in {**self.fixtures, "enscrive-canvas": said}.items():
+            routes[f"/{name}"] = (200, data, {})
+            entries[name] = (f"{base}/{name}", _sha256_bytes(data), len(data))
+        routes["/latest.json"] = (200, _make_suite_manifest(entries), {"Content-Type": "application/json"})
+        home = self.tmp / "home"
+        home.mkdir(exist_ok=True)
+        prefix = home / "my bin"
+        with unittest.mock.patch.dict(self.extra_env, {"SHELL": shell}):
+            proc = self._run_with_custom_cosign(
+                [f"--target={TEST_TARGET}", f"--prefix={prefix}", f"--manifest-url={base}/latest.json", "--local", *extra],
+                cosign_script=None,
+            )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        return proc, home
+
+    def test_suite_adds_the_path_once_and_studio_to_the_programs(self):
+        for _ in range(2):
+            proc, home = self._suite_with_shell("/bin/bash", "--suite")
+            self.assertNotIn("NOTE:", proc.stdout)
+        text = (home / ".bashrc").read_text(encoding="utf-8")
+        self.assertEqual(text.count("added by the Enscrive installer"), 1)
+        found = subprocess.run(
+            ["sh", "-c", f'. "{home}/.bashrc"; command -v enscrive-canvas'],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(found.stdout.strip(), f"{home}/my bin/enscrive-canvas")
+        self.assertEqual((self.tmp / "menu.log").read_text(encoding="utf-8"), "asked: menu add\n" * 2)
+
+    def test_the_profile_is_left_alone_when_asked_or_unknown_or_without_suite(self):
+        for shell, extra in (("/bin/bash", ("--suite", "--no-modify-path")), ("/usr/bin/fish", ("--suite",)), ("/bin/bash", ())):
+            proc, home = self._suite_with_shell(shell, *extra)
+            self.assertIn("NOTE:", proc.stdout)
+            self.assertEqual([p.name for p in home.iterdir() if p.name.startswith(".")], [])
 
     def test_suite_fails_closed_atomically_when_companion_cosign_or_sha_fails(self):
         routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
