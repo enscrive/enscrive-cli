@@ -150,11 +150,15 @@ require_cmd() {
 # Stop with the one line that repairs it, before anything is fetched.
 need_programs() {
     _missing=""
-    if [ "$CLI_ONLY" -eq 0 ]; then
-        for _p in git tar gzip; do
-            command -v "$_p" >/dev/null 2>&1 || _missing="${_missing:+$_missing }$_p"
-        done
+    _needs="git tar gzip"
+    if [ "$CLI_ONLY" -eq 1 ]; then
+        # One plain file; but a cosign that has to come too is packed.
+        _needs="tar gzip"
+        if [ "$INSECURE$LOCAL" != 00 ] || command -v cosign >/dev/null 2>&1; then _needs=""; fi
     fi
+    for _p in $_needs; do
+        command -v "$_p" >/dev/null 2>&1 || _missing="${_missing:+$_missing }$_p"
+    done
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
         _missing="${_missing:+$_missing }curl"
     fi
@@ -182,7 +186,7 @@ name_of() {
         enscrive-canvas|enscrive-studio|enscrive-sessiond) printf 'Enscrive Studio' ;;
         enscrive-code) printf 'Enscrive Code' ;;
         enscrive-docs) printf 'Enscrive Docs' ;;
-        enscrive)      printf 'The enscrive program' ;;
+        enscrive)      printf 'The enscrive command' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
@@ -198,8 +202,9 @@ system_of() {
 }
 
 # What a person can do. The details are in the log.
-AGAIN="Run the same line again. If it says this again, do not install it another way: tell Enscrive, and send the details."
-LATER="This is a mistake of ours, not yours. Run the same line again later."
+WRITE_TO="inquire@enscrive.io"
+AGAIN="Run the same line again. If it says this again, please do not install it another way: write to $WRITE_TO and send the details."
+LATER="This is our mistake, not yours. Run the same line again later."
 
 # fail WHAT_HAPPENED WHAT_TO_DO: for the time in which all output goes to the log, which is kept only for this.
 SAID=0
@@ -576,7 +581,8 @@ cosign_identity_for_binary() {
 COSIGN="cosign"
 COSIGN_FETCHED=0
 COSIGN_VERSION="v3.1.1"
-COSIGN_BYTES=140588378
+# Its own release has the same program packed too (59 MB, not 141). The checksum is that of the program itself.
+COSIGN_BYTES=58751428
 COSIGN_SHA256="ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
 
 # The one an installation before this brought. It goes into each new version's folder too:
@@ -604,11 +610,14 @@ fetch_cosign_if_missing() {
     cosign_is_missing || return 0
     [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || return 1
     echo "cosign is not installed; fetching cosign $COSIGN_VERSION to verify signatures ..."
-    fetch "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64" \
-        "$TMPDIR_WORK/cosign" || return 1
+    fetch "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign_${COSIGN_VERSION#v}_x86_64.apk" \
+        "$TMPDIR_WORK/cosign.packed" || return 1
+    # One file by its name, into ours: whatever else the package holds is written nowhere.
+    tar -xzOf "$TMPDIR_WORK/cosign.packed" usr/bin/cosign-linux-amd64 > "$TMPDIR_WORK/cosign" || true
+    rm -f "$TMPDIR_WORK/cosign.packed"
     if [ "$(sha256_file "$TMPDIR_WORK/cosign")" != "$COSIGN_SHA256" ]; then
         echo "error: the downloaded cosign $COSIGN_VERSION does not match its pinned SHA256; it was not run." >&2
-        fail "cosign, which checks the signatures, did not arrive as it was published, and was not run." "$AGAIN"
+        fail "cosign, which checks the signatures, did not arrive complete, or not as it was published, and was not run." "$AGAIN"
     fi
     chmod 0755 "$TMPDIR_WORK/cosign"
     COSIGN="$TMPDIR_WORK/cosign"
@@ -660,7 +669,7 @@ stage_and_verify_binary() {
         echo "error: SHA256 mismatch for $_bin" >&2
         echo "  expected: $_expected_sha" >&2
         echo "  actual:   $_actual_sha" >&2
-        fail "$(name_of "$_bin") did not arrive as it was published." "$AGAIN"
+        fail "$(name_of "$_bin") did not arrive complete, or not as we published it." "$AGAIN"
     fi
     echo "SHA256 OK."
 
@@ -775,7 +784,7 @@ else
     TARGET="$(detect_target)"
 fi
 [ "$CLI_ONLY" -eq 0 ] || EVERYTHING="enscrive"
-if [ "$CLI_ONLY" -eq 1 ]; then _what="the enscrive program"; else _what="Enscrive"; fi
+if [ "$CLI_ONLY" -eq 1 ]; then _what="the enscrive command"; else _what="Enscrive"; fi
 echo "Installing $_what for $(system_of "$TARGET")."
 
 # ---------------------------------------------------------------------------
@@ -813,15 +822,16 @@ done
 
 # Is all of it here already, whole and with its signature checked? By its parts: the list gets a new version also for
 # programs that are not installed here.
+is_whole() { [ -x "$PREFIX/$1" ] && grep -qxF "$(sha256_file "$PREFIX/$1") $1" "$RELEASES/current/checked"; }
 is_here() {
     [ -f "$RELEASES/current/checked" ] && [ -f "$RELEASES/current/list.json" ] || return 1
     for _part in $EVERYTHING; do
         _old="$(extract_binary_field "$RELEASES/current/list.json" "$_part" "$TARGET" "sha256" 2>/dev/null)" || return 1
         [ "$_old" = "$(extract_binary_field "$MANIFEST_PATH" "$_part" "$TARGET" "sha256" 2>/dev/null)" ] || return 1
-        [ -x "$PREFIX/$_part" ] && grep -qxF "$(sha256_file "$PREFIX/$_part") $_part" "$RELEASES/current/checked" || return 1
+        is_whole "$_part" || return 1
     done
     # The cosign that was brought belongs to it.
-    [ ! -L "$PREFIX/cosign" ] || [ -x "$PREFIX/cosign" ]
+    ! grep -q ' cosign$' "$RELEASES/current/checked" || is_whole cosign
 }
 version_in() { sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1; }
 if [ "$CLI_ONLY" -eq 0 ] && is_here; then

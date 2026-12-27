@@ -117,7 +117,7 @@ def _make_clean_bin_dir(tmp_dir: Path, *, cosign_exit: int | None) -> str:
     required_tools = [
         "sh", "curl", "sha256sum", "shasum", "mktemp", "uname", "rm",
         "mkdir", "cp", "mv", "dirname", "chmod", "cut", "awk", "python3", "jq", "ls", "cat",
-        "tr", "printf",
+        "tr", "printf", "tar", "gzip",
     ]
     for tool in required_tools:
         found = shutil.which(tool)
@@ -130,6 +130,20 @@ def _make_clean_bin_dir(tmp_dir: Path, *, cosign_exit: int | None) -> str:
         stub.write_text(f"#!/bin/sh\necho 'stub cosign invoked' >&2\nexit {cosign_exit}\n")
         stub.chmod(0o755)
     return str(bin_dir)
+
+
+def _packed(program: bytes) -> bytes:
+    """As cosign's own release packs it."""
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in (("usr/bin/cosign-linux-amd64", program), ("../../escaped", b"x")):
+            info = tarfile.TarInfo(name=name)
+            info.size, info.mode = len(data), 0o755
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
 
 
 def _with_details(proc: subprocess.CompletedProcess[str]) -> subprocess.CompletedProcess[str]:
@@ -180,7 +194,7 @@ class LocalModeInstallerTests(unittest.TestCase):
         served = self.tmp / "served-cosign"
         served.unlink(missing_ok=True)
         if cosign is not None:
-            served.write_bytes(cosign)
+            served.write_bytes(_packed(cosign))
         stub = bin_dir / "curl"
         stub.unlink()
         stub.write_text(
@@ -226,6 +240,8 @@ class LocalModeInstallerTests(unittest.TestCase):
         self.assertEqual((prefix / "cosign").read_bytes(), good)
         self.assertTrue((prefix / "enscrive").exists())
 
+        self.assertFalse(list(self.tmp.rglob("escaped")))
+
         # Other bytes than the pinned ones are never run and nothing is installed.
         proc, prefix = install("wrong-bytes", good, None)
         self.assertNotEqual(proc.returncode, 0)
@@ -270,7 +286,7 @@ class LocalModeInstallerTests(unittest.TestCase):
         self.assertTrue(installed.is_file())
         self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
         self.assertEqual(installed.read_bytes(), self.fixture_binary)
-        self.assertIn("The enscrive program: downloaded, checksum checked, signature not", proc.stdout)
+        self.assertIn("The enscrive command: downloaded, checksum checked, signature not", proc.stdout)
         self.assertIn("--local mode active", proc.stderr)
         self.assertNotIn("stub cosign invoked", proc.stderr)
         self.assertIn("/latest.json", hits)
@@ -963,7 +979,7 @@ class WholeInstallerTests(unittest.TestCase):
     def test_a_missing_part_or_a_bad_one_changes_nothing(self):
         for part, known in (("enscrive-studio", "Enscrive Studio"), ("enscrive-sessiond", "Enscrive Studio"),
                             ("enscrive-canvas", "Enscrive Studio"), ("enscrive-code", "Enscrive Code"),
-                            ("enscrive-docs", "Enscrive Docs"), ("enscrive", "The enscrive program")):
+                            ("enscrive-docs", "Enscrive Docs"), ("enscrive", "The enscrive command")):
             manifest, hits = self._serve(leave_out=part)
             self._nothing_changed(*self._install(manifest),
                                   f"{known} is not available for this computer yet (Linux on Intel or AMD). Nothing was installed.")
@@ -1037,7 +1053,7 @@ class WholeInstallerTests(unittest.TestCase):
             scripts.append(self.tmp / f"install-{n}.sh")
             scripts[n].write_text(source.replace(pin, _sha256_bytes(data)))
             served.append(self.tmp / f"cosign-{n}")
-            served[n].write_bytes(data)
+            served[n].write_bytes(_packed(data))
         bin_ = self.tmp / "home" / ".local" / "bin"
 
         def go(version: str, *args: str, pinned: int = 0, on_path: bool = True, own: str | None = None):
@@ -1080,6 +1096,13 @@ class WholeInstallerTests(unittest.TestCase):
         (bin_ / "cosign").resolve().write_text(f"#!/bin/sh\necho by planted >> '{ran}'\nexit 0\n")
         self.assertEqual(go("v12", pinned=1), ["2"] * 6)
         self.assertEqual(asked(1), 2)
+        # The same list again. Damaged, without its name, or gone behind it: it comes again. Whole: nothing is new.
+        for n, spoil in enumerate((lambda: (bin_ / "cosign").resolve().write_text("damaged"), lambda: (bin_ / "cosign").unlink(),
+                                   lambda: (bin_ / "cosign").resolve().unlink())):
+            spoil()
+            self.assertEqual(go("v12", pinned=1), ["2"] * 6)
+            self.assertEqual(asked(1), 3 + n)
+            self.assertEqual(go("v12", pinned=1), [])
 
     def test_a_cosign_of_the_machine_is_kept_and_none_is_brought(self):
         for version in ("v1", "v2", "v3"):
@@ -1112,7 +1135,7 @@ class WholeInstallerTests(unittest.TestCase):
         self.assertEqual(proc.stdout.splitlines(), [
             "Installing Enscrive for Linux on Intel or AMD.",
             "About 1 MB to download.",
-            "The enscrive program: downloaded, signature checked",
+            "The enscrive command: downloaded, signature checked",
             "Enscrive Studio: downloaded, signature checked",
             "Enscrive Code: downloaded, signature checked",
             "Enscrive Docs: downloaded, signature checked",
@@ -1134,7 +1157,7 @@ class WholeInstallerTests(unittest.TestCase):
         self.assertIn("\nAbout 3 MB to download.\n", self._install(manifest)[0].stdout)
         never = self.tmp / "never"
         proc, _ = self._install(self._serve(fixtures=self._of("v2"))[0], cosign=None, github=never)
-        self.assertIn("\nAbout 141 MB to download.\n", proc.stdout)
+        self.assertIn("\nAbout 59 MB to download.\n", proc.stdout)
 
     def test_the_second_run_downloads_and_changes_nothing(self):
         def state(root: Path):
@@ -1151,7 +1174,6 @@ class WholeInstallerTests(unittest.TestCase):
         self.assertEqual(state(self.tmp / "home"), before)
         # What was installed without a check of its signature does not count, and neither does what is gone.
         for spoil in (lambda: (prefix / "enscrive-code").unlink(),
-                      lambda: (prefix / "cosign").symlink_to(self.tmp / "nothing"),
                       lambda: self._install(self._serve(version="v3", fixtures=self._of("v3"))[0], "--insecure")):
             spoil()
             fixtures = self._of("v3") if (prefix / "enscrive").read_bytes() != self.fixtures["enscrive"] else None
@@ -1159,7 +1181,6 @@ class WholeInstallerTests(unittest.TestCase):
             proc, _ = self._install(manifest)
             self.assertIn("/enscrive-code", hits)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            (prefix / "cosign").unlink(missing_ok=True)
 
     def test_a_failure_says_what_happened_what_to_do_and_where_the_details_are(self):
         manifest, _ = self._serve(wrong="enscrive-docs")
@@ -1167,8 +1188,8 @@ class WholeInstallerTests(unittest.TestCase):
         said = proc.stderr.splitlines()
         self.assertEqual(said[:3], [
             "",
-            "Enscrive Docs did not arrive as it was published. Nothing was installed.",
-            "Run the same line again. If it says this again, do not install it another way: tell Enscrive, and send the details.",
+            "Enscrive Docs did not arrive complete, or not as we published it. Nothing was installed.",
+            "Run the same line again. If it says this again, please do not install it another way: write to inquire@enscrive.io and send the details.",
         ])
         self.assertRegex(said[3], r"^Details: /\S+/enscrive-install-\w+$")
         self.assertIn("error: SHA256 mismatch for enscrive-docs", said)
@@ -1196,6 +1217,8 @@ class WholeInstallerTests(unittest.TestCase):
             if line:
                 self.assertIn(f"\n  {line}\n", proc.stderr)
             self.assertEqual(proc.stdout, "")
+        proc, prefix = self._install(manifest, "--cli-only", omit_tools={"git", "tar"}, stubs=("dnf",), cosign=None)
+        self._nothing_changed(proc, prefix, "Enscrive needs tar, which this computer does not have.")
         self.assertEqual(hits, [])
 
     def test_only_the_program_for_servers(self):
