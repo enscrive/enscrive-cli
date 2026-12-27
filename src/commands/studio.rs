@@ -21,8 +21,9 @@ pub const DEFAULT_STUDIO_URL: &str = "http://127.0.0.1:4173";
 const DEFAULT_STUDIO_PORT: u16 = 4173;
 
 /// The installer, which brings Studio: shown when Studio binaries are absent.
+/// Dev's address until the public one has this installer: that one still brings only `enscrive`.
 pub const SUITE_INSTALL_COMMAND: &str =
-    "curl -fsSL https://install.enscrive.io/install.sh | sh";
+    "curl -fsSL https://install.enscrive.io/dev/install.sh | sh";
 
 /// Initial Studio workspace slice.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]

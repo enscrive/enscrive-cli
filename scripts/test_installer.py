@@ -835,6 +835,9 @@ class WholeInstallerTests(unittest.TestCase):
         omit_tools: set[str] | None = None,
         shell: str = "/bin/bash",
         stubs: tuple[str, ...] = (),
+        path_too: tuple[str, ...] = (),
+        script: Path = INSTALL_SH,
+        github: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         bin_dir = self.tmp / f"bin-{len(list(self.tmp.glob('bin-*')))}"
         bin_dir.mkdir(parents=True, exist_ok=True)
@@ -857,18 +860,25 @@ class WholeInstallerTests(unittest.TestCase):
             (bin_dir / name).chmod(0o755)
         if "curl" in omit and "wget" not in omit:
             (bin_dir / "wget").symlink_to(shutil.which("wget"))
+        if github is not None:
+            (bin_dir / "curl").unlink()
+            (bin_dir / "curl").write_text(
+                "#!/bin/sh\n"
+                f'case "$*" in *//github.com/sigstore/*) echo x >> "{github}.asked"; for o; do :; done; exec cp "{github}" "$o";; esac\n'
+                f'exec {shutil.which("curl")} "$@"\n')
+            (bin_dir / "curl").chmod(0o755)
         if cosign_script is not None:
             stub = bin_dir / "cosign"
             stub.write_text(cosign_script, encoding="utf-8")
             stub.chmod(0o755)
         env = {
-            "PATH": str(bin_dir),
+            "PATH": os.pathsep.join([str(bin_dir), *path_too]),
             "HOME": str(self.tmp / "home"),
             "LC_ALL": "C",
             "SHELL": shell,
         }
         return subprocess.run(
-            ["sh", str(INSTALL_SH), *args],
+            ["sh", str(script), *args],
             env=env,
             capture_output=True,
             text=True,
@@ -998,6 +1008,58 @@ class WholeInstallerTests(unittest.TestCase):
         self.assertNotEqual((releases / "current").resolve(), releases / "v2")
         self.assertEqual((releases / "previous").resolve(), releases / "v2")
         self.assertEqual([p.name for p in releases.iterdir() if p.name.startswith(".")], [])
+
+    def test_a_cosign_that_was_brought_stays_through_every_installation(self):
+        pin = "ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
+        source = INSTALL_SH.read_text()
+        self.assertEqual(source.count(pin), 1)
+        bytes_of = [f"#!/bin/sh\necho verified by {n}\nexit 0\n".encode() for n in (1, 2)]
+        scripts, served = [], []
+        for n, data in enumerate(bytes_of):
+            scripts.append(self.tmp / f"install-{n}.sh")
+            scripts[n].write_text(source.replace(pin, _sha256_bytes(data)))
+            served.append(self.tmp / f"cosign-{n}")
+            served[n].write_bytes(data)
+        bin_ = self.tmp / "home" / ".local" / "bin"
+
+        def go(version: str, *args: str, pinned: int = 0, on_path: bool = True, own: str | None = None):
+            manifest, _ = self._serve(version=version)
+            proc, _ = self._install(manifest, *args, cosign=own, script=scripts[pinned], github=served[pinned],
+                                    path_too=(str(bin_),) if on_path else ())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((bin_ / "cosign").is_symlink(), version)
+            self.assertEqual((bin_ / "cosign").read_bytes(), bytes_of[pinned], version)
+            return proc
+
+        def asked(n: int) -> int:
+            log = Path(f"{served[n]}.asked")
+            return len(log.read_text().splitlines()) if log.exists() else 0
+
+        for version in ("v1", "v2", "v3", "v4", "v5"):
+            self.assertIn("verified by 1", go(version).stdout)
+        go("v5")
+        go("v6", on_path=False)
+        go("v7", "--local")
+        go("v8", "--insecure")
+        # The machine got one of its own meanwhile: ours stays whole beside it.
+        go("v9", own="#!/bin/sh\nexit 0\n")
+        self.assertEqual(asked(0), 1)
+        # A newer installer trusts another cosign, and so does not run the one it finds.
+        proc = go("v10", pinned=1)
+        self.assertNotIn("verified by 1", proc.stdout)
+        go("v11", pinned=1)
+        self.assertEqual(asked(1), 1)
+        # Something else was put into its place on the disk: it is not run, and is replaced.
+        (bin_ / "cosign").resolve().write_text("#!/bin/sh\necho planted\nexit 0\n")
+        self.assertNotIn("planted", go("v12", pinned=1).stdout)
+        self.assertEqual(asked(1), 2)
+
+    def test_a_cosign_of_the_machine_is_kept_and_none_is_brought(self):
+        for version in ("v1", "v2", "v3"):
+            manifest, _ = self._serve(version=version)
+            proc, prefix = self._install(manifest)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(os.path.lexists(prefix / "cosign"))
 
     def test_it_takes_the_place_of_an_older_plain_program(self):
         prefix = self.tmp / "home" / ".local" / "bin"

@@ -545,8 +545,23 @@ COSIGN_FETCHED=0
 COSIGN_VERSION="v3.1.1"
 COSIGN_SHA256="ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"
 
+# The one an installation before this brought. It goes into each new version's folder too:
+# its name in PREFIX leads through `current`, and would lead to nothing there.
+cosign_is_ours() { [ "$(readlink "$PREFIX/cosign" 2>/dev/null)" = "$RELEASES/current/cosign" ]; }
+keep_our_cosign() {
+    cosign_is_ours && [ -f "$PREFIX/cosign" ] || return 0
+    cp "$PREFIX/cosign" "$TMPDIR_WORK/cosign.kept" || return 0
+    [ "$(sha256_file "$TMPDIR_WORK/cosign.kept")" = "$COSIGN_SHA256" ] || return 0
+    mv "$TMPDIR_WORK/cosign.kept" "$TMPDIR_WORK/cosign"
+    chmod 0755 "$TMPDIR_WORK/cosign"
+    COSIGN="$TMPDIR_WORK/cosign"
+    COSIGN_FETCHED=1
+}
+
 fetch_cosign_if_missing() {
-    if command -v "$COSIGN" >/dev/null 2>&1; then
+    [ "$COSIGN_FETCHED" -eq 0 ] || return 0
+    # Ours is run only when it has the pinned checksum, so one that was not kept is fetched again.
+    if ! cosign_is_ours && command -v "$COSIGN" >/dev/null 2>&1; then
         return 0
     fi
     [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ] || return 1
@@ -751,6 +766,8 @@ fi
 # Prerequisites
 # ---------------------------------------------------------------------------
 need_programs
+case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
+RELEASES="$(dirname "$PREFIX")/share/enscrive/studio-releases"
 
 # ---------------------------------------------------------------------------
 # Resolve target triple
@@ -791,6 +808,7 @@ for _part in $EVERYTHING; do
         exit 1
     fi
 done
+keep_our_cosign
 for _part in $EVERYTHING; do
     stage_and_verify_binary "$_part"
 done
@@ -802,8 +820,6 @@ done
 # the version before stays whole (`previous`). The place beside ~/.local/bin is
 # the one from which Studio's terminal service takes over running terminals.
 # ---------------------------------------------------------------------------
-case "$PREFIX" in /*) ;; *) PREFIX="$PWD/$PREFIX" ;; esac
-RELEASES="$(dirname "$PREFIX")/share/enscrive/studio-releases"
 cannot() { echo "error: $1 Nothing was changed." >&2; exit 1; }
 mkdir -p "$PREFIX" 2>/dev/null && [ -w "$PREFIX" ] || cannot "$PREFIX cannot be written."
 for _part in $EVERYTHING; do
