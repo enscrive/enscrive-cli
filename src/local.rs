@@ -1128,6 +1128,10 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
         .or_else(|| database_url_password(&developer_env_path))
         .or_else(|| database_url_password(&observe_env_path))
         .unwrap_or_else(|| generate_secret(24));
+    // OPS-26: made once and kept, like the others; never "admin".
+    let grafana_password = read_env_value(&infra_env_path, "GRAFANA_ADMIN_PASSWORD")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| generate_secret(24));
     // ENS-153 (4b): generate a stable docs API key. Persisted in docs.env so
     // the sidecar reads it as ENSCRIVE_API_KEY on every start. Reading back
     // from the existing env file makes re-init idempotent.
@@ -1212,6 +1216,7 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
             &config_dir,
             &postgres_password,
             &qdrant_api_key,
+            &grafana_password,
         ),
     )?;
     write_text(&config_dir.join("initdb.sql"), &render_postgres_init())?;
@@ -1225,7 +1230,12 @@ pub async fn init_self_managed(opts: SelfManagedInitOptions) -> Result<Value, St
     )?;
     write_text(
         &config_dir.join("infra.env"),
-        &render_infra_env(&local, &postgres_password, &qdrant_api_key),
+        &render_infra_env(
+            &local,
+            &postgres_password,
+            &qdrant_api_key,
+            &grafana_password,
+        ),
     )?;
     developer_doc.merge_rendered(&render_developer_env(
         &local,
@@ -1363,6 +1373,13 @@ pub async fn start(opts: StartOptions) -> Result<Value, String> {
         .local
         .clone()
         .ok_or("selected local profile disappeared")?;
+    if let Some(notice) = fs::read_to_string(&local.compose_file).ok().and_then(|compose| {
+        let is_default = profiles.default_profile.as_deref() == Some(profile_name.as_str());
+        open_ports_notice(&profile_name, is_default, &local, &compose)
+    }) {
+        // stderr: stdout is the JSON answer.
+        eprintln!("{notice}");
+    }
     let developer_site_root = resolve_developer_site_root(&home, &local.binaries)?;
     let leptos_output_name = developer_site_root
         .as_deref()
@@ -1911,12 +1928,17 @@ limits_config:
     .to_string()
 }
 
+/// Every port is published on 127.0.0.1 only (OPS-26): without an address the
+/// container runtime opens it on every network this machine is in, past most
+/// firewalls. Nothing in the stack needs more: the services and the portal
+/// listen on 127.0.0.1 and every rendered address says 127.0.0.1.
 fn render_local_compose(
     local: &LocalProfile,
     data_dir: &Path,
     config_dir: &Path,
     postgres_password: &str,
     qdrant_api_key: &str,
+    grafana_password: &str,
 ) -> String {
     let grafana_service = if let Some(port) = local.ports.grafana {
         format!(
@@ -1925,13 +1947,16 @@ fn render_local_compose(
     image: grafana/grafana:10.4.3
     restart: unless-stopped
     ports:
-      - "{port}:3000"
+      - "127.0.0.1:{port}:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_PASSWORD: {grafana_password}
     depends_on:
       - loki
-"#
+"#,
+            // It may be one the user wrote into infra.env: `$` is a variable to
+            // compose, and a JSON string is a valid YAML one.
+            grafana_password = Value::from(grafana_password.replace('$', "$$")),
         )
     } else {
         String::new()
@@ -1944,7 +1969,7 @@ services:
     image: postgres:16
     restart: unless-stopped
     ports:
-      - "{postgres_port}:5432"
+      - "127.0.0.1:{postgres_port}:5432"
     environment:
       POSTGRES_USER: enscrive
       POSTGRES_PASSWORD: {postgres_password}
@@ -1960,7 +1985,7 @@ services:
       - postgres
     command: start-dev
     ports:
-      - "{keycloak_port}:8080"
+      - "127.0.0.1:{keycloak_port}:8080"
     environment:
       KEYCLOAK_ADMIN: {keycloak_admin}
       KEYCLOAK_ADMIN_PASSWORD: {keycloak_password}
@@ -1975,8 +2000,8 @@ services:
     image: qdrant/qdrant:v1.14.0
     restart: unless-stopped
     ports:
-      - "{qdrant_http}:6333"
-      - "{qdrant_grpc}:6334"
+      - "127.0.0.1:{qdrant_http}:6333"
+      - "127.0.0.1:{qdrant_grpc}:6334"
     environment:
       QDRANT__SERVICE__API_KEY: {qdrant_api_key}
     volumes:
@@ -1987,7 +2012,7 @@ services:
     restart: unless-stopped
     command: -config.file=/etc/loki/config.yaml
     ports:
-      - "{loki_port}:3100"
+      - "127.0.0.1:{loki_port}:3100"
     volumes:
       - "{loki_config}:/etc/loki/config.yaml:ro,Z"
       - "{loki_data}:/loki:Z"
@@ -2024,9 +2049,108 @@ services:
     .to_string()
 }
 
-fn render_infra_env(local: &LocalProfile, postgres_password: &str, qdrant_api_key: &str) -> String {
+/// The services whose ports are open beyond this machine (OPS-26), in the
+/// file's order. Stacks written before the ports were bound to 127.0.0.1 have
+/// all of them open; only `init` rewrites the file.
+///
+/// It reads the file `render_local_compose` writes, of any version, and not
+/// YAML in general: services indented by two spaces, a `ports:` line, and one
+/// `- "[address:]port:port"` per line. A hand-made file in another form (a
+/// flow list, `target:`/`published:`) is not judged, so it never warns wrongly.
+fn services_open_to_the_network(compose: &str) -> Vec<String> {
+    let mut open: Vec<String> = Vec::new();
+    let (mut service, mut in_ports) = (String::new(), false);
+    for line in compose.lines() {
+        let line = line.split(" #").next().unwrap_or_default();
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if let Some(item) = text.strip_prefix("- ") {
+            let mapping = item.trim().trim_matches(|c| c == '"' || c == '\'');
+            if in_ports && published_to_the_network(mapping) && !open.contains(&service) {
+                open.push(service.clone());
+            }
+            continue;
+        }
+        in_ports = text == "ports:";
+        if line.starts_with("  ") && !line.starts_with("   ") && text.ends_with(':') {
+            service = text.trim_end_matches(':').to_string();
+        }
+    }
+    open
+}
+
+/// Whether a short port mapping (`[address:][port:]port[/tcp]`) is reachable
+/// from other machines. `false` for anything that is no such mapping.
+fn published_to_the_network(mapping: &str) -> bool {
+    let is_port = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '-');
+    let mapping = mapping.split('/').next().unwrap_or_default();
+    let mut parts = mapping.rsplitn(3, ':');
+    let (container, host_port, address) = (parts.next(), parts.next(), parts.next());
+    if !container.is_some_and(is_port) || !host_port.is_none_or(|p| p.is_empty() || is_port(p)) {
+        return false;
+    }
+    match address {
+        // No address is every address.
+        None => true,
+        Some("localhost") => false,
+        Some(address) => !address
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+    }
+}
+
+/// What `start` says about a stack that is still open, and the command that
+/// closes it. The command keeps what `init` would otherwise reset: Grafana and
+/// the portal's port.
+fn open_ports_notice(
+    profile_name: &str,
+    is_default: bool,
+    local: &LocalProfile,
+    compose: &str,
+) -> Option<String> {
+    let open = services_open_to_the_network(compose);
+    if open.is_empty() {
+        return None;
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    let profile_name = if !profile_name.starts_with('-') && profile_name.chars().all(plain) {
+        profile_name.to_string()
+    } else {
+        format!("'{}'", profile_name.replace('\'', r"'\''"))
+    };
+    let enscrive = if is_default {
+        "enscrive".to_string()
+    } else {
+        format!("enscrive --profile {profile_name}")
+    };
+    let mut init = format!("enscrive init --mode self-managed --profile-name {profile_name}");
+    if local.ports.grafana.is_some() {
+        init.push_str(" --with-grafana");
+    }
+    if local.ports.developer != 3000 {
+        init.push_str(&format!(" --developer-port {}", local.ports.developer));
+    }
+    Some(format!(
+        "Warning: other machines on your network can reach these parts of your local stack: {}.\n\
+         To close them, run: {enscrive} stop && {init} && {enscrive} start\n\
+         Your data and keys stay as they are{}.",
+        open.join(", "),
+        // Grafana keeps nothing outside its container.
+        if local.ports.grafana.is_some() { "; Grafana starts empty" } else { "" }
+    ))
+}
+
+fn render_infra_env(
+    local: &LocalProfile,
+    postgres_password: &str,
+    qdrant_api_key: &str,
+    grafana_password: &str,
+) -> String {
     format!(
-        "POSTGRES_PASSWORD={postgres_password}\nQDRANT_API_KEY={qdrant_api_key}\nKEYCLOAK_ADMIN_PASSWORD={keycloak_admin_password}\nLOCAL_DOCKER_PROJECT={docker_project}\n",
+        "POSTGRES_PASSWORD={postgres_password}\nQDRANT_API_KEY={qdrant_api_key}\nKEYCLOAK_ADMIN_PASSWORD={keycloak_admin_password}\nGRAFANA_ADMIN_PASSWORD={grafana_password}\nLOCAL_DOCKER_PROJECT={docker_project}\n",
         postgres_password = postgres_password,
         qdrant_api_key = qdrant_api_key,
         keycloak_admin_password = local.keycloak.admin_password,
@@ -5446,6 +5570,121 @@ mod tests {
     }
 
     // See allow rationale above: serializes env-var mutation across tests.
+    /// OPS-26, through the real `init`: what the file on disk opens, where the
+    /// Grafana password goes, and that a second `init` keeps it.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn ops26_init_opens_no_port_beyond_this_machine_and_makes_a_grafana_password() {
+        let _guard = crate::test_support::lock_env();
+        let temp = TempDir::new().unwrap();
+        set_xdg(&temp);
+        let options = || SelfManagedInitOptions {
+            profile_name: Some("local".to_string()),
+            with_grafana: true,
+            developer_port: Some(4000),
+            developer_bin: Some("/tmp/enscrive-developer".to_string()),
+            observe_bin: Some("/tmp/enscrive-observe".to_string()),
+            embed_bin: Some("/tmp/enscrive-embed".to_string()),
+            esm_bin: None,
+            docs_bin: Some("/tmp/enscrive-docs-test-stub-not-real".to_string()),
+            openai_api_key: None,
+            anthropic_api_key: None,
+            voyage_api_key: None,
+            nebius_api_key: Some("neb-first".to_string()),
+            set_default: true,
+            manifest_url: None,
+            expected_manifest_sha256: None,
+            pinset_origin: None,
+            force_refetch: false,
+        };
+        let answer = init_prepared_fixture(options()).await.unwrap();
+        let config_dir = cli_home().unwrap().config_root.join("profiles").join("local");
+        let compose = std::fs::read_to_string(config_dir.join("docker-compose.yml")).unwrap();
+        let published: Vec<&str> = compose
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("- \"") && l.trim_end_matches('"').ends_with(|c: char| c.is_ascii_digit()))
+            .collect();
+        assert_eq!(published.len(), 6, "{published:?}");
+        assert!(published.iter().all(|p| p.starts_with("- \"127.0.0.1:")), "{published:?}");
+        assert_eq!(services_open_to_the_network(&compose), Vec::<String>::new());
+
+        let password = read_env_value(&config_dir.join("infra.env"), "GRAFANA_ADMIN_PASSWORD").unwrap();
+        assert_eq!(password.len(), 24);
+        assert!(compose.contains(&format!("GF_SECURITY_ADMIN_PASSWORD: \"{password}\"")));
+        assert!(!compose.contains("PASSWORD: admin"));
+        assert!(!answer.to_string().contains(&password), "init must not print it");
+
+        init_prepared_fixture(options()).await.unwrap();
+        assert_eq!(
+            read_env_value(&config_dir.join("infra.env"), "GRAFANA_ADMIN_PASSWORD").unwrap(),
+            password
+        );
+
+        // The same stack as an older CLI wrote it.
+        let old = compose.replace("127.0.0.1:", "");
+        assert_eq!(
+            services_open_to_the_network(&old),
+            ["postgres", "keycloak", "qdrant", "loki", "grafana"]
+        );
+        let local = load_profiles().unwrap().profiles["local"].local.clone().unwrap();
+        assert_eq!(open_ports_notice("local", true, &local, &compose), None);
+        assert_eq!(
+            open_ports_notice("local", true, &local, &old).unwrap(),
+            "Warning: other machines on your network can reach these parts of your local stack: \
+             postgres, keycloak, qdrant, loki, grafana.\n\
+             To close them, run: enscrive stop && enscrive init --mode self-managed --profile-name local \
+             --with-grafana --developer-port 4000 && enscrive start\n\
+             Your data and keys stay as they are; Grafana starts empty."
+        );
+        let other = open_ports_notice("work", false, &local, &old).unwrap();
+        assert!(other.contains("run: enscrive --profile work stop && "), "{other}");
+        assert!(other.contains(" && enscrive --profile work start\n"), "{other}");
+        let odd = open_ports_notice("it's mine", false, &local, &old).unwrap();
+        assert!(odd.contains(r"--profile 'it'\''s mine' stop"), "{odd}");
+        // A port somebody opened by hand in one service only.
+        let one = compose.replace("127.0.0.1:3100:", "0.0.0.0:3100:");
+        assert_eq!(services_open_to_the_network(&one), ["loki"]);
+
+        // An emptied entry is no password; one the user chose is kept, and written safely.
+        let infra_path = config_dir.join("infra.env");
+        let infra = std::fs::read_to_string(&infra_path).unwrap();
+        for (entry, wanted) in [("", None), ("a\"b\\c$d", Some(r#"PASSWORD: "a\"b\\c$$d""#))] {
+            let line = |value: &str| format!("GRAFANA_ADMIN_PASSWORD={value}\n");
+            std::fs::write(&infra_path, infra.replace(&line(&password), &line(entry))).unwrap();
+            init_prepared_fixture(options()).await.unwrap();
+            let now = read_env_value(&infra_path, "GRAFANA_ADMIN_PASSWORD").unwrap();
+            let compose = std::fs::read_to_string(config_dir.join("docker-compose.yml")).unwrap();
+            match wanted {
+                None => assert!(now.len() == 24 && now != password),
+                Some(wanted) => {
+                    assert_eq!(now, entry);
+                    assert!(compose.contains(wanted), "{wanted}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ops26_which_mappings_are_open() {
+        for open in [
+            "5432", "5432:5432", "5432:5432/tcp", ":5432:5432", "0.0.0.0:5432:5432", "[::]:5432:5432",
+            "192.168.1.4:5432:5432", "127.foo:5432:5432", "127.0.0.1.example.com:5432:5432",
+        ] {
+            assert!(published_to_the_network(open), "{open}");
+        }
+        for closed in [
+            "127.0.0.1:5432:5432", "127.0.0.2:5432:5432/tcp", "127.0.0.1::5432", "[::1]:5432:5432",
+            "localhost:5432:5432", "target: 5432", "/data:/var/lib:Z", "loki",
+        ] {
+            assert!(!published_to_the_network(closed), "{closed}");
+        }
+        let file = "services:\n  one:\n    ports: # the database\n      -   '5432:5432'  # open\n    \
+                    expose:\n      - \"1\"\n  two:\n    volumes:\n      - \"1:2\"\n    ports:\n      \
+                    - target: 5432\n        host_ip: 127.0.0.1\n";
+        assert_eq!(services_open_to_the_network(file), ["one"]);
+    }
+
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn init_self_managed_preserves_existing_local_secrets() {

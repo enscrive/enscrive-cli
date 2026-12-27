@@ -92,6 +92,8 @@ API keys will be available at [enscrive.io/pricing](https://enscrive.io/pricing)
 
 You run the full stack on your machine: `enscrive-developer` + `enscrive-observe` + `enscrive-embed` + Postgres, Keycloak, Qdrant, and Loki, under Docker or Podman.
 
+Everything listens on `127.0.0.1` only: no other machine can reach the stack. The passwords made by `init` are in `~/.config/enscrive/profiles/<profile>/infra.env`; with `--with-grafana`, Grafana's user is `admin` and its password is `GRAFANA_ADMIN_PASSWORD` there.
+
 **Prerequisites.** A container runtime — **Docker or rootless Podman, both supported natively** — plus its compose implementation, and provider API key(s) for at least one embedding backend. The CLI probes `docker` first, then `podman`, and resolves the first compose implementation it finds (`docker compose` → `podman compose` → `podman-compose` → `docker-compose`). Podman needs no Docker shim and no `DOCKER_HOST` of your own: when Podman is selected the CLI wires the rootless socket itself. Both runtimes are exercised on every pull request by the clean-room onboard gate.
 
 On Fedora (Podman is preinstalled on most Fedora/RHEL systems):
