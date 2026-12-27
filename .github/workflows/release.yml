@@ -75,8 +75,10 @@ jobs:
           # (Self-hosted EC2 enscrive-builder pool decommissioned 2026-06-19;
           # cut over to ubuntu-latest.)
           # Mac/ARM64/musl deferred to a later phase.
+          # Ubuntu 22.04, so that the program also starts on it and on Debian 12
+          # without a word about the system's library (checked below).
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             cross: false
     steps:
       - name: Checkout
@@ -115,6 +117,10 @@ jobs:
           cp "$SRC" "$DST"
           chmod +x "$DST"
           ls -lh "$DST"
+
+      - name: Runs on Ubuntu 22.04 and Debian 12
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: bash scripts/check-glibc.sh 2.35 "dist/${BINARY_NAME}-${{ matrix.target }}"
 
       - name: Compute SHA256 (Linux)
         if: runner.os == 'Linux'
