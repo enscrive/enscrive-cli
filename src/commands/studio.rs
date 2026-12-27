@@ -5,8 +5,8 @@
 //! launch, local server probing/startup, and headless Pure-Rust WASM URL
 //! fallback. When `enscrive-canvas` is not on `PATH` (or when `--url` targets a
 //! remote/HTTPS Studio API), falls back directly to `enscrive-studio` and, if
-//! neither binary is installed, prints the one-line workstation `--suite`
-//! install command and exits non-zero cleanly.
+//! neither binary is installed, says that Studio does not come with the
+//! installer yet and exits non-zero cleanly.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -19,10 +19,6 @@ pub const DEFAULT_STUDIO_URL: &str = "http://127.0.0.1:4173";
 
 /// Default local Studio server port when `--url` matches loopback default.
 const DEFAULT_STUDIO_PORT: u16 = 4173;
-
-/// One-line workstation suite installer command shown when Studio binaries are absent.
-pub const SUITE_INSTALL_COMMAND: &str =
-    "curl -fsSL https://install.enscrive.io/dev/install.sh | sh -s -- --suite";
 
 /// Initial Studio workspace slice.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -366,14 +362,7 @@ pub fn find_companion_binary(name: &str) -> Option<PathBuf> {
 
 /// Format the actionable error printed when neither `enscrive-canvas` nor `enscrive-studio` is installed.
 pub fn format_missing_studio_error() -> String {
-    format!(
-        concat!(
-            "enscrive studio: neither `enscrive-canvas` nor `enscrive-studio` was found on PATH.\n\n",
-            "Install the full Enscrive workstation suite with:\n\n",
-            "  {install}\n",
-        ),
-        install = SUITE_INSTALL_COMMAND,
-    )
+    "Enscrive Studio is not installed on this computer. It does not come with the installer yet.\n".to_string()
 }
 
 /// Execute `enscrive studio` and return the process exit status code.
@@ -553,7 +542,8 @@ mod tests {
 
         let missing_plan = resolve_launch_plan(&args, None, None, true);
         assert_eq!(missing_plan, StudioLaunchPlan::NotInstalled);
-        assert!(format_missing_studio_error().contains(SUITE_INSTALL_COMMAND));
+        // No command here: the installer does not bring Studio yet.
+        assert!(!format_missing_studio_error().contains("install.sh"));
     }
 
     #[test]
