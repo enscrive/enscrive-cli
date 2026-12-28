@@ -125,8 +125,10 @@ fn follow(mut child: Child, is_window: bool, written: &mut File, place: &Path) -
         }
         let asked = ASKED_TO_STOP.swap(0, Ordering::SeqCst);
         if asked != 0 {
-            // SAFETY: a signal to our own child, which has not been waited for.
-            unsafe { libc::kill(child.id() as libc::pid_t, asked) };
+            // To all of them, as the terminal does: the window may stand already, and must not stay
+            // behind without its server.
+            // SAFETY: the group is our own child's, which has not been waited for.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), asked) };
         }
         if window_is_there(child.id(), is_window) {
             if stands_since.get_or_insert_with(Instant::now).elapsed() >= STANDS {

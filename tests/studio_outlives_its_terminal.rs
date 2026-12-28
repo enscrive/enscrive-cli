@@ -12,9 +12,16 @@ use std::time::{Duration, Instant};
 fn home(canvas: &str, window: &str) -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     for (name, does) in [("enscrive-canvas", canvas), ("enscrive-studio", window)] {
-        let program = home.path().join(name);
-        fs::write(&program, format!("#!/bin/sh\n{does}\n")).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        // By a program of its own: a file that this one writes counts as busy in every other test
+        // that starts something meanwhile.
+        let words = home.path().join("words");
+        fs::write(&words, format!("#!/bin/sh\n{does}\n")).unwrap();
+        fs::set_permissions(&words, fs::Permissions::from_mode(0o755)).unwrap();
+        let copied = Command::new("cp")
+            .arg(&words)
+            .arg(home.path().join(name))
+            .status();
+        assert!(copied.unwrap().success());
     }
     home
 }
@@ -138,6 +145,45 @@ fn without_a_window_it_stays_here_and_ctrl_c_reaches_it() {
         assert!(words.contains(part), "{part}: {words}");
     }
     assert!(began.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn ctrl_c_in_the_first_seconds_takes_the_window_down_with_its_server() {
+    let home = home(
+        "echo $$ > \"$HOME/server\"; enscrive-studio",
+        "echo $$ > \"$HOME/window\"; while :; do sleep 0.2; done",
+    );
+    let mut child = studio(home.path()).spawn().unwrap();
+    let began = Instant::now();
+    while !home.path().join("window").exists() {
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "the window has to be there before"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    let left: Vec<_> = ["server", "window"]
+        .into_iter()
+        .filter(|name| {
+            let pid = fs::read_to_string(home.path().join(name)).unwrap();
+            let is_there = session(&pid).is_some();
+            let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
+            is_there
+        })
+        .collect();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(left.is_empty(), "still there: {left:?}");
 }
 
 #[test]
