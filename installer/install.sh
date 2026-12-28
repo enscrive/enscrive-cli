@@ -834,8 +834,27 @@ is_here() {
     ! grep -q ' cosign$' "$RELEASES/current/checked" || is_whole cosign
 }
 version_in() { sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1; }
+# A Studio that is open goes on in the version in which it was started. Only the programs of this installation are
+# looked at, by their file; nothing else of them is read or shown.
+say_when_studio_is_old() {
+    _ours="$(cd "$RELEASES" && pwd -P)" && _names="$(cd "$PREFIX" && pwd -P)" || return 0
+    for _proc in /proc/[0-9]*; do
+        _exe="$(readlink "$_proc/exe" 2>/dev/null)" || continue
+        case "${_exe% (deleted)}" in
+            "$_ours"/*/enscrive-studio|"$_names"/enscrive-studio) ;;
+            *) continue ;;
+        esac
+        _runs="$(sha256_file "$_proc/exe" 2>/dev/null)"
+        if [ -n "$_runs" ] && [ "$_runs" != "$(sha256_file "$RELEASES/current/enscrive-studio")" ]; then
+            echo ""
+            echo "Studio is still open in the old version. Save what you are writing, close Studio, and open it again to use $(version_in "$RELEASES/current/list.json")."
+            return 0
+        fi
+    done
+}
 if [ "$CLI_ONLY" -eq 0 ] && is_here; then
     echo "You have the newest version, $(version_in "$RELEASES/current/list.json"). Nothing was changed."
+    say_when_studio_is_old
     exit 0
 fi
 
@@ -970,4 +989,7 @@ if [ "$CLI_ONLY" -eq 1 ]; then
 fi
 # Docs home for the public CLI (PUBLIC-CLI-DOCS proposal §4, venue B).
 echo "Docs: https://enscrive.io/docs"
-[ "$CLI_ONLY" -eq 1 ] || printf '\n  version %s, in %s\n' "$VERSION" "$_dir"
+if [ "$CLI_ONLY" -eq 0 ]; then
+    printf '\n  version %s, in %s\n' "$VERSION" "$_dir"
+    say_when_studio_is_old
+fi
