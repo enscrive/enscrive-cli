@@ -199,7 +199,14 @@ fn where_no_file_can_be_written_it_runs_here_as_before() {
 fn in_windows(wslg: &str) -> (tempfile::TempDir, Output, String) {
     let (home, mut cmd) = made_for_windows(wslg);
     let output = cmd.output().unwrap();
-    let window = fs::read_to_string(home.path().join("window")).unwrap();
+    let window = home.path().join("window");
+    let stood = fs::metadata(&window).unwrap().modified().unwrap();
+    let after = stood.elapsed().unwrap();
+    assert!(
+        after < Duration::from_millis(5500),
+        "nothing waits for Windows: {after:?}"
+    );
+    let window = fs::read_to_string(window).unwrap();
     (home, output, window)
 }
 
@@ -318,4 +325,37 @@ fn inside_windows_ctrl_c_reaches_studio_until_the_terminal_is_given_back() {
     assert!(gone, "Ctrl+C has not reached it: {words}");
     assert_ne!(output.status.code(), Some(0), "{words}");
     assert!(!words.contains("is open"), "{words}");
+}
+
+/// Studio opened five times leaves five helpers, but not when their windows are closed.
+#[test]
+fn for_the_terminals_one_helper_is_enough() {
+    let (home, _) = made_for_windows("exit 1");
+    let service = Command::new("setsid")
+        .arg(home.path().join("enscrive-sessiond"))
+        .env("HOME", home.path())
+        .spawn();
+    let mut service = service.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let helper = || {
+        let mut cmd = studio(home.path());
+        cmd.args(["--waits-for", &i32::MAX.to_string()]);
+        cmd.spawn().unwrap()
+    };
+    let mut helpers: Vec<_> = (0..3).map(|_| helper()).collect();
+    std::thread::sleep(Duration::from_secs(3));
+    let waiting = |helpers: &mut Vec<std::process::Child>| {
+        let mut waits = helpers.iter_mut().map(|h| h.try_wait().unwrap().is_none());
+        waits.by_ref().filter(|w| *w).count()
+    };
+    let with_the_service = waiting(&mut helpers);
+    end(&fs::read_to_string(home.path().join("serves")).unwrap());
+    let _ = service.wait();
+    std::thread::sleep(Duration::from_secs(3));
+    let after_it = waiting(&mut helpers);
+    for helper in &mut helpers {
+        let _ = helper.kill();
+        let _ = helper.wait();
+    }
+    assert_eq!((with_the_service, after_it), (1, 0));
 }

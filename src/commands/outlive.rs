@@ -124,7 +124,8 @@ impl Linux {
     }
 }
 
-/// Until Studio has ended, and the terminal service too: an agent works on there when the window is closed.
+/// Until Studio has ended, and the terminal service too: an agent works on there when the window is closed. Every start of
+/// Studio has a helper; for the service one of them is enough, so the others leave with their Studio.
 pub fn wait_for_all(studio: u32) {
     let began = |pid: u32| {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -132,8 +133,40 @@ pub fn wait_for_all(studio: u32) {
         (after_name.first() != Some(&"Z")).then(|| after_name.get(19).map(|t| t.to_string()))?
     };
     let same = began(studio);
-    while (same.is_some() && began(studio) == same) || service_runs() {
+    while same.is_some() && began(studio) == same {
         std::thread::sleep(Duration::from_secs(1));
+    }
+    let _lock = match only_one() {
+        Ok(lock) => lock,
+        Err(io::ErrorKind::WouldBlock) => return,
+        // Without a place for a lock, rather one too many than an agent that is ended.
+        Err(_) => None,
+    };
+    while service_runs() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Held as long as the file is open.
+fn only_one() -> Result<Option<File>, io::ErrorKind> {
+    use std::os::fd::AsRawFd;
+    let place = log_place().ok_or(io::ErrorKind::NotFound)?;
+    let place = place.with_file_name("studio.waits.lock");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(place.parent().unwrap_or(&place))
+        .map_err(|e| e.kind())?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(place)
+        .map_err(|e| e.kind())?;
+    // SAFETY: a file that is open here.
+    match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } {
+        0 => Ok(Some(file)),
+        _ => Err(io::Error::last_os_error().kind()),
     }
 }
 
@@ -147,9 +180,14 @@ fn service_runs() -> bool {
         .flatten()
         .any(|entry| {
             let of = |file| fs::read(entry.path().join(file)).unwrap_or_default();
-            // The system keeps 15 signs of a name. Of a program that has ended, or is not ours, it gives no surroundings.
-            of("comm") == b"enscrive-sessio\n"
-                && of("environ").split(|b| *b == 0).any(|v| v == mine)
+            // The system keeps 15 signs of a name. After a renewal that failed the name is a number, and only the file
+            // of the program tells.
+            let program = fs::read_link(entry.path().join("exe")).unwrap_or_default();
+            let program = program.file_name().unwrap_or_default().to_string_lossy();
+            let is_service = of("comm") == b"enscrive-sessio\n"
+                || program.trim_end_matches(" (deleted)") == "enscrive-sessiond";
+            // Of a program that has ended, or is not ours, it gives no surroundings.
+            is_service && of("environ").split(|b| *b == 0).any(|v| v == mine)
         })
 }
 
