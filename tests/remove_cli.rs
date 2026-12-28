@@ -120,7 +120,7 @@ fn everything_of_the_installer_goes_and_nothing_else() {
     assert!(
         code == Some(0)
             && said.contains("Enscrive is removed.")
-            && said.contains("The terminals that Studio keeps running end."),
+            && said.contains("The terminals that Studio kept running are closed now."),
         "{said}"
     );
     assert!(!said.contains("left alone"), "{said}");

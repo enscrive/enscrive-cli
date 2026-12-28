@@ -18,6 +18,7 @@ const MARK: &str = "# added by the Enscrive installer";
 
 const WINDOW: &str = "enscrive-studio";
 const SERVER: &str = "enscrive-canvas";
+const TERMINALS: &str = "enscrive-sessiond";
 const STILL_OPEN: &str =
     "Enscrive Studio is still open. Close it, then type the line again. Nothing was removed.";
 
@@ -294,8 +295,7 @@ pub fn run(args: &RemoveArgs) -> Result<(), String> {
         .ok_or(
             "This enscrive was not put here by the installer, so it cannot be removed this way.",
         )?;
-    let running = installed.running();
-    if typed_in_studio(&running) {
+    if typed_in_studio(&installed.running()) {
         return Err("You are typing this in a terminal of Enscrive Studio, which has to be closed first. Type the line in another terminal. Nothing was removed.".into());
     }
     if installed.runs(WINDOW) {
@@ -309,9 +309,6 @@ pub fn run(args: &RemoveArgs) -> Result<(), String> {
         println!("  {}", name.display());
     }
     println!("\nYour projects, your keys and what you wrote in Studio stay where they are.");
-    if !running.is_empty() {
-        println!("The terminals that Studio keeps running end.");
-    }
     if !args.yes {
         if !io::stdin().is_terminal() {
             return Err("Nothing was removed. Add --yes to remove it without a question.".into());
@@ -325,8 +322,12 @@ pub fn run(args: &RemoveArgs) -> Result<(), String> {
             return Ok(());
         }
     }
+    let had_terminals = installed.runs(TERMINALS);
     if !installed.close(Duration::from_secs(20)) {
         return Err(STILL_OPEN.into());
+    }
+    if had_terminals {
+        println!("The terminals that Studio kept running are closed now.");
     }
     let left = installed.remove(&profiles(home), menu_entry(home, &installed).as_deref());
     if !left.changed.is_empty() {
