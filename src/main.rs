@@ -104,6 +104,9 @@ enum Commands {
     /// Launch Unified Enscrive Studio (its window, or an address for the browser)
     Studio(commands::studio::StudioArgs),
 
+    /// Remove Enscrive from this computer; your projects stay
+    Remove(commands::remove::RemoveArgs),
+
     /// Initialize a managed or self-managed Enscrive profile
     Init(InitArgs),
 
@@ -4610,6 +4613,7 @@ fn cmd_key_for_command(cmd: &Commands) -> Option<&'static str> {
         | Commands::NorthStar(_) => return None,
         // Local/operator/license commands: no tier gating.
         Commands::Studio(_)
+        | Commands::Remove(_)
         | Commands::Init(_)
         | Commands::Start(_)
         | Commands::Stop(_)
@@ -4691,6 +4695,7 @@ async fn main() {
     };
     let api_context = match &cli.command {
         Commands::Studio(_)
+        | Commands::Remove(_)
         | Commands::Init(_)
         | Commands::Start(_)
         | Commands::Stop(_)
@@ -4772,6 +4777,12 @@ async fn main() {
             let code = commands::studio::run(args);
             if code != 0 {
                 std::process::exit(code);
+            }
+        }
+        Commands::Remove(args) => {
+            if let Err(why) = commands::remove::run(args) {
+                eprintln!("{why}");
+                std::process::exit(1);
             }
         }
         Commands::Init(args) => {
@@ -10319,6 +10330,7 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
     const TIER_SKIP_LIST: &[&str] = &[
         // Local / operator / setup commands (no /v1 endpoint).
         "studio",
+        "remove",
         "init",
         "start",
         "stop",
