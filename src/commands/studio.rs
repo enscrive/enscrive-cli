@@ -393,12 +393,12 @@ pub fn run(args: &StudioArgs) -> i32 {
     );
 
     match plan {
-        StudioLaunchPlan::CanvasWrapper { binary, args } => exec_child(&binary, &args, None),
+        StudioLaunchPlan::CanvasWrapper { binary, args } => exec_child(&binary, &args, None, false),
         StudioLaunchPlan::DirectStudio {
             binary,
             args,
             workdir,
-        } => exec_child(&binary, &args, workdir.as_deref()),
+        } => exec_child(&binary, &args, workdir.as_deref(), true),
         StudioLaunchPlan::RemoteWasmUrl { web_url, reason } => {
             println!(
                 "Enscrive Studio (Headless WASM Fallback — {reason})\nOpen Pure-Rust Studio in your browser:\n\n  {web_url}\n"
@@ -412,14 +412,24 @@ pub fn run(args: &StudioArgs) -> i32 {
     }
 }
 
-fn exec_child(binary: &Path, args: &[String], workdir: Option<&Path>) -> i32 {
+fn exec_child(binary: &Path, args: &[String], workdir: Option<&Path>, is_window: bool) -> i32 {
     let mut cmd = Command::new(binary);
     cmd.args(args);
     if let Some(dir) = workdir {
         cmd.current_dir(dir);
     }
-    match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1),
+    // Without a screen there is no window: then it runs here, until Ctrl+C, as it says itself.
+    #[cfg(target_os = "linux")]
+    let ended = has_gui_display()
+        .then(|| super::outlive::start(&mut cmd, is_window))
+        .flatten();
+    #[cfg(not(target_os = "linux"))]
+    let ended = {
+        let _ = is_window;
+        None
+    };
+    match ended.unwrap_or_else(|| cmd.status().map(|status| status.code().unwrap_or(1))) {
+        Ok(code) => code,
         Err(err) => {
             eprintln!(
                 "enscrive studio: failed to launch {}: {err}",

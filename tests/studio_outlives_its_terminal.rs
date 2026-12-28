@@ -1,0 +1,150 @@
+//! `enscrive studio` with the real program and stand-ins for Studio: it lets go of the terminal
+//! once the window stands, and hides nothing before that.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// A home with a `enscrive-canvas` that does `canvas`, and a window that does `window`.
+fn home(canvas: &str, window: &str) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    for (name, does) in [("enscrive-canvas", canvas), ("enscrive-studio", window)] {
+        let program = home.path().join(name);
+        fs::write(&program, format!("#!/bin/sh\n{does}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    home
+}
+
+fn studio(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_enscrive"));
+    cmd.arg("studio")
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+        .env("WAYLAND_DISPLAY", "none-of-ours")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn said(output: &Output) -> String {
+    String::from_utf8([output.stdout.clone(), output.stderr.clone()].concat()).unwrap()
+}
+
+/// Session of a process, None when it is gone.
+fn session(pid: &str) -> Option<i32> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).ok()?;
+    let rest: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    (rest[0] != "Z").then(|| rest[3].parse().unwrap())
+}
+
+#[test]
+fn it_goes_on_in_a_session_of_its_own_once_the_window_stands() {
+    let home = home(
+        "echo from the server; enscrive-studio",
+        "echo $$ > \"$HOME/window\"; echo a grey warning >&2; while :; do sleep 1; done",
+    );
+    let output = studio(home.path()).output().unwrap();
+    let words = said(&output);
+    let pid = fs::read_to_string(home.path().join("window")).unwrap();
+    let theirs = session(&pid);
+    let mine = session(&std::process::id().to_string());
+    let _ = Command::new("kill")
+        .args(["--", &format!("-{}", theirs.unwrap_or(i32::MAX))])
+        .status();
+
+    assert_eq!(output.status.code(), Some(0), "{words}");
+    assert!(
+        theirs.is_some(),
+        "the window goes on after the command has ended"
+    );
+    assert_ne!(theirs, mine, "closing the terminal would end it");
+    let place = home.path().join(".local/state/enscrive/studio.log");
+    assert!(
+        words.contains("It stays open when you close this terminal.")
+            && words.contains(&place.display().to_string()),
+        "{words}"
+    );
+    assert!(!words.contains("grey warning"), "{words}");
+    let log = fs::read_to_string(&place).unwrap();
+    assert!(
+        log.contains("from the server") && log.contains("a grey warning"),
+        "{log}"
+    );
+    assert_eq!(
+        fs::metadata(&place).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn what_ends_before_a_window_stands_is_said_here_with_its_code() {
+    let home = home("echo your data is not ready >&2; exit 3", "");
+    let output = studio(home.path()).output().unwrap();
+    let words = said(&output);
+    assert_eq!(output.status.code(), Some(3), "{words}");
+    assert!(
+        words.contains("your data is not ready") && !words.contains("is open"),
+        "{words}"
+    );
+}
+
+#[test]
+fn without_a_window_it_stays_here_and_ctrl_c_reaches_it() {
+    let home = home(
+        "enscrive-studio; echo it runs until you press Ctrl+C here; trap 'echo stopped; exit 7' INT; while :; do sleep 0.1; done",
+        "echo no window here >&2; exit 4",
+    );
+    let began = Instant::now();
+    let mut child = studio(home.path()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(8));
+    let pid = child.id().to_string();
+    assert!(
+        session(&pid).is_some(),
+        "it must not let go without a window"
+    );
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let asked = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if asked.elapsed() > Duration::from_secs(10) {
+            // Its whole session, or this test would wait for it.
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", &home.path().display().to_string()])
+                .status();
+            let _ = child.kill();
+            panic!("Ctrl+C has not reached it");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let words = said(&output);
+    assert_eq!(output.status.code(), Some(7), "{words}");
+    for part in [
+        "no window here",
+        "it runs until you press Ctrl+C here",
+        "stopped",
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert!(began.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn where_no_file_can_be_written_it_runs_here_as_before() {
+    let home = home("echo here; exit 5", "");
+    fs::write(home.path().join(".local"), "a file in the way").unwrap();
+    let output = studio(home.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(5), "{}", said(&output));
+    assert!(said(&output).contains("here"));
+}
