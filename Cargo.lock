@@ -254,6 +254,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures-util",
+ "libc",
  "rand 0.8.5",
  "reqwest",
  "rpassword",

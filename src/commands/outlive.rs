@@ -1,0 +1,147 @@
+//! Studio goes on when the terminal is closed in which somebody typed `enscrive studio`.
+//!
+//! It gets a session of its own, and what it writes goes into a file. The terminal is given back
+//! only when the window is really there. Until then everything is as if it ran here: what it says is
+//! shown, Ctrl+C reaches it, and its exit code is ours. So no failure is hidden in a file.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+const WINDOW: &str = "enscrive-studio";
+/// A window that cannot open ends within this time.
+const STANDS: Duration = Duration::from_secs(4);
+/// Whoever waits longer than this sees what is written.
+const PATIENCE: Duration = Duration::from_secs(6);
+
+static ASKED_TO_STOP: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note(signal: libc::c_int) {
+    ASKED_TO_STOP.store(signal, Ordering::SeqCst);
+}
+
+/// Where Studio's messages lie.
+fn log_place() -> Option<PathBuf> {
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let state =
+        absolute("XDG_STATE_HOME").or_else(|| Some(absolute("HOME")?.join(".local/state")))?;
+    Some(state.join("enscrive/studio.log"))
+}
+
+/// A new file for this start, for this person only. The one before stays beside it.
+fn open_log(place: &Path) -> io::Result<File> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(place.parent().unwrap_or(place))?;
+    let _ = fs::rename(place, place.with_extension("before.log"));
+    OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(place)
+}
+
+/// Does the window run: the program itself, or a child of it?
+fn window_is_there(child: u32, is_window: bool) -> bool {
+    let alive = |stat: &str| {
+        let (name, rest) = stat.split_once('(')?.1.rsplit_once(')')?;
+        let mut rest = rest.split_whitespace();
+        let (state, parent) = (rest.next()?, rest.next()?.parse::<u32>().ok()?);
+        (state != "Z").then(|| (name.to_string(), parent))
+    };
+    let of = |pid: &str| alive(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?);
+    if is_window {
+        return of(&child.to_string()).is_some();
+    }
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let pid = entry.file_name();
+            let digits = pid
+                .to_str()
+                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()));
+            digits
+                .and_then(of)
+                .is_some_and(|(name, parent)| parent == child && name == WINDOW)
+        })
+}
+
+fn show_new(written: &mut File) {
+    let mut new = Vec::new();
+    if written.read_to_end(&mut new).is_ok_and(|n| n > 0) {
+        let mut out = io::stderr().lock();
+        let _ = out.write_all(&new).and_then(|()| out.flush());
+    }
+}
+
+/// Start `cmd` and wait until its window stands, or until it ends. None: there is no place for its
+/// messages, and nothing was started.
+pub fn start(cmd: &mut Command, is_window: bool) -> Option<io::Result<i32>> {
+    let place = log_place()?;
+    let log = open_log(&place).ok()?;
+    let (to_err, mut written) = (log.try_clone().ok()?, File::open(&place).ok()?);
+    cmd.stdin(Stdio::null()).stdout(log).stderr(to_err);
+    // SAFETY: setsid is async-signal-safe and touches no memory of this program.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    // SAFETY: the handler only stores a number.
+    unsafe {
+        let handler = note as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    Some(
+        cmd.spawn()
+            .and_then(|child| follow(child, is_window, &mut written, &place)),
+    )
+}
+
+fn follow(mut child: Child, is_window: bool, written: &mut File, place: &Path) -> io::Result<i32> {
+    let began = Instant::now();
+    let mut stands_since = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            show_new(written);
+            return Ok(status.code().unwrap_or(1));
+        }
+        let asked = ASKED_TO_STOP.swap(0, Ordering::SeqCst);
+        if asked != 0 {
+            // To all of them, as the terminal does: the window may stand already, and must not stay
+            // behind without its server.
+            // SAFETY: the group is our own child's, which has not been waited for.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), asked) };
+        }
+        if window_is_there(child.id(), is_window) {
+            if stands_since.get_or_insert_with(Instant::now).elapsed() >= STANDS {
+                println!("Enscrive Studio is open. It stays open when you close this terminal.");
+                println!("Its messages are in {}", place.display());
+                return Ok(0);
+            }
+        } else {
+            stands_since = None;
+            if began.elapsed() >= PATIENCE {
+                show_new(written);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

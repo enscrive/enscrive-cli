@@ -41,6 +41,9 @@ tempfile = "3"
 # features are not unified into the release build.
 tokio = { version = "1", features = ["test-util"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
