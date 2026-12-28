@@ -78,6 +78,49 @@ fn window_is_there(child: u32, is_window: bool) -> bool {
         })
 }
 
+/// Windows ends a Linux inside it (WSL) some seconds after the last thing in it that was started from Windows, whatever
+/// else runs there. A terminal is such a thing, and Studio in a session of its own is not. So something of Windows waits
+/// here until `child` has ended. False: Windows did not do it.
+fn linux_stays(child: u32) -> bool {
+    let Some(linux) = std::env::var_os("WSL_DISTRO_NAME").filter(|name| !name.is_empty()) else {
+        return true;
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let fixed = ["/mnt/c/Program Files/WSL", "/mnt/c/Windows/System32"].map(PathBuf::from);
+    let Some(wslg) = std::env::split_paths(&path)
+        .chain(fixed)
+        .map(|dir| dir.join("wslg.exe"))
+        .find(|file| file.is_file())
+    else {
+        return false;
+    };
+    // wslg.exe and not wsl.exe: it opens no black window.
+    let mut keeper = Command::new(wslg);
+    keeper.arg("-d").arg(linux);
+    keeper.args(["--", "/usr/bin/tail", &format!("--pid={child}")]);
+    keeper.args(["-f", "/dev/null"]);
+    keeper.stdin(Stdio::null()).stdout(Stdio::null());
+    keeper.stderr(Stdio::null());
+    let Ok(mut keeper) = in_a_session_of_its_own(&mut keeper).spawn() else {
+        return false;
+    };
+    std::thread::sleep(Duration::from_secs(2));
+    matches!(keeper.try_wait(), Ok(None))
+}
+
+fn in_a_session_of_its_own(cmd: &mut Command) -> &mut Command {
+    // SAFETY: setsid is async-signal-safe and touches no memory of this program.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
 fn show_new(written: &mut File) {
     let mut new = Vec::new();
     if written.read_to_end(&mut new).is_ok_and(|n| n > 0) {
@@ -93,16 +136,7 @@ pub fn start(cmd: &mut Command, is_window: bool) -> Option<io::Result<i32>> {
     let log = open_log(&place).ok()?;
     let (to_err, mut written) = (log.try_clone().ok()?, File::open(&place).ok()?);
     cmd.stdin(Stdio::null()).stdout(log).stderr(to_err);
-    // SAFETY: setsid is async-signal-safe and touches no memory of this program.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
+    in_a_session_of_its_own(cmd);
     // SAFETY: the handler only stores a number.
     unsafe {
         let handler = note as extern "C" fn(libc::c_int) as libc::sighandler_t;
@@ -132,7 +166,15 @@ fn follow(mut child: Child, is_window: bool, written: &mut File, place: &Path) -
         }
         if window_is_there(child.id(), is_window) {
             if stands_since.get_or_insert_with(Instant::now).elapsed() >= STANDS {
-                println!("Enscrive Studio is open. It stays open when you close this terminal.");
+                if linux_stays(child.id()) {
+                    println!(
+                        "Enscrive Studio is open. It stays open when you close this terminal."
+                    );
+                } else {
+                    println!(
+                        "Enscrive Studio is open. Leave this terminal open: Studio closes with it."
+                    );
+                }
                 println!("Its messages are in {}", place.display());
                 return Ok(0);
             }

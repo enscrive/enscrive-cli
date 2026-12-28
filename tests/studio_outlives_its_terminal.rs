@@ -194,3 +194,74 @@ fn where_no_file_can_be_written_it_runs_here_as_before() {
     assert_eq!(output.status.code(), Some(5), "{}", said(&output));
     assert!(said(&output).contains("here"));
 }
+
+/// Studio in a Linux inside Windows, with this for Windows' own `wslg.exe`. What was said, and the window's number.
+fn in_windows(wslg: &str) -> (tempfile::TempDir, Output, String) {
+    let home = home(
+        "enscrive-studio",
+        "echo $$ > \"$HOME/window\"; while :; do sleep 0.2; done",
+    );
+    let words = home.path().join("words");
+    fs::write(&words, format!("#!/bin/sh\n{wslg}\n")).unwrap();
+    let at = home.path().join("wslg.exe");
+    assert!(
+        Command::new("cp")
+            .arg(&words)
+            .arg(&at)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = studio(home.path())
+        .env("WSL_DISTRO_NAME", "Ubuntu-26.04")
+        .output()
+        .unwrap();
+    let window = fs::read_to_string(home.path().join("window")).unwrap();
+    (home, output, window)
+}
+
+fn end(window: &str) {
+    let group = session(window).unwrap_or(i32::MAX);
+    let _ = Command::new("kill")
+        .args(["--", &format!("-{group}")])
+        .status();
+}
+
+/// Windows ends a Linux in which nothing runs that was started from Windows, whatever else runs there.
+#[test]
+fn inside_windows_something_of_windows_waits_as_long_as_studio_runs() {
+    let (home, output, window) = in_windows(
+        "echo $$ > \"$HOME/keeper\"; echo \"$@\" > \"$HOME/asked\"; shift 3; exec \"$@\"",
+    );
+    let read = |name: &str| fs::read_to_string(home.path().join(name)).unwrap_or_default();
+    let (keeper, asked) = (read("keeper"), read("asked"));
+    let (waits, mine) = (session(&keeper), session(&std::process::id().to_string()));
+    end(&window);
+    let ended = Instant::now();
+    while session(&keeper).is_some() && ended.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(asked.starts_with("-d Ubuntu-26.04 -- "), "{asked:?}");
+    assert!(waits.is_some(), "it waits while Studio runs");
+    assert_ne!(waits, mine, "closing the terminal would end it");
+    assert_eq!(session(&keeper), None, "it ends with Studio");
+    let words = said(&output);
+    assert!(
+        words.contains("It stays open when you close this terminal."),
+        "{words}"
+    );
+}
+
+#[test]
+fn inside_windows_nothing_is_promised_when_windows_does_not_help() {
+    let (_home, output, window) = in_windows("exit 1");
+    end(&window);
+    let words = said(&output);
+    assert_eq!(output.status.code(), Some(0), "{words}");
+    assert!(
+        words.contains("Leave this terminal open: Studio closes with it.")
+            && !words.contains("stays open"),
+        "{words}"
+    );
+}
