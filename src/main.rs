@@ -101,7 +101,7 @@ pub fn command_for_test() -> clap::Command {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Launch Unified Enscrive Studio (defaults to --slice developer; native GUI or headless WASM URL)
+    /// Launch Unified Enscrive Studio (its window, or an address for the browser)
     Studio(commands::studio::StudioArgs),
 
     /// Initialize a managed or self-managed Enscrive profile
@@ -11273,7 +11273,7 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
         match Cli::parse_from(["enscrive", "studio"]).command {
             Commands::Studio(args) => {
                 assert_eq!(args.path, None);
-                assert_eq!(args.slice, StudioSlice::Developer);
+                assert_eq!(args.slice, None);
                 assert_eq!(args.lens, None);
                 assert_eq!(args.url, DEFAULT_STUDIO_URL);
                 assert!(!args.no_splash);
@@ -11297,7 +11297,7 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
         {
             Commands::Studio(args) => {
                 assert_eq!(args.path, Some(std::path::PathBuf::from("/tmp/project")));
-                assert_eq!(args.slice, StudioSlice::Docs);
+                assert_eq!(args.slice, Some(StudioSlice::Docs));
                 assert_eq!(args.lens.as_deref(), Some("api"));
                 assert_eq!(args.url, "http://127.0.0.1:4190");
                 assert!(args.no_splash);
@@ -11307,7 +11307,6 @@ data: {\"total_segments\":1,\"processing_time_ms\":42,\"template_name\":\"Narrat
 
         let help = command_for_test().render_help().to_string();
         assert!(help.contains("studio"));
-        assert!(help.contains("--slice developer"));
     }
 }
 

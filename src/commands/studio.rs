@@ -1,7 +1,7 @@
 //! Unified Enscrive Studio launcher (`enscrive studio`).
 //!
-//! Forwards cleanly to `enscrive-canvas studio` (injecting `--slice developer`
-//! by default unless overridden), which handles native `enscrive-studio`
+//! Forwards cleanly to `enscrive-canvas studio`, with a view only if the person
+//! named one: else Studio chooses. That program handles native `enscrive-studio`
 //! launch, local server probing/startup, and headless Pure-Rust WASM URL
 //! fallback. When `enscrive-canvas` is not on `PATH` (or when `--url` targets a
 //! remote/HTTPS Studio API), falls back directly to `enscrive-studio` and, if
@@ -61,14 +61,9 @@ pub struct StudioArgs {
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
 
-    /// Initial Studio slice to open
-    #[arg(
-        long = "slice",
-        short = 's',
-        value_enum,
-        default_value_t = StudioSlice::Developer
-    )]
-    pub slice: StudioSlice,
+    /// Where Studio begins; without it Studio chooses
+    #[arg(long = "slice", short = 's', value_enum)]
+    pub slice: Option<StudioSlice>,
 
     /// Optional Studio lens (e.g. api, sieve, enclave, sql, voice, migrations, ledger)
     #[arg(long = "lens", short = 'l', value_name = "LENS")]
@@ -157,16 +152,24 @@ pub fn parse_local_http_bind_port(url: &str) -> Option<(IpAddr, u16)> {
     Some((ip, port))
 }
 
+impl StudioArgs {
+    /// The view that the person named. A lens belongs to Developer unless they named another.
+    fn view(&self) -> Option<StudioSlice> {
+        let lens = self.lens.as_deref().is_some_and(|l| !l.trim().is_empty());
+        self.slice.or(lens.then_some(StudioSlice::Developer))
+    }
+}
+
 /// Build the clickable Pure-Rust WASM URL for a given base URL, slice, and optional lens.
-pub fn studio_web_url(api_url: &str, slice: StudioSlice, lens: Option<&str>) -> String {
+pub fn studio_web_url(api_url: &str, slice: Option<StudioSlice>, lens: Option<&str>) -> String {
     let base = normalized_studio_url(api_url);
     let route = match (slice, lens.map(|l| l.trim().to_ascii_lowercase())) {
-        (StudioSlice::Developer, Some(ref l))
+        (Some(StudioSlice::Developer), Some(ref l))
             if matches!(l.as_str(), "api" | "api-explorer" | "explorer" | "openapi") =>
         {
             "/developer/api".to_string()
         }
-        _ => format!("/{}", slice.as_str()),
+        (slice, _) => format!("/{}", slice.map_or("", StudioSlice::as_str)),
     };
     format!("{base}{route}")
 }
@@ -177,8 +180,10 @@ pub fn build_canvas_studio_args(args: &StudioArgs) -> Vec<String> {
     if let Some(ref path) = args.path {
         forwarded.push(path.to_string_lossy().into_owned());
     }
-    forwarded.push("--slice".to_string());
-    forwarded.push(args.slice.as_str().to_string());
+    if let Some(view) = args.view() {
+        forwarded.push("--slice".to_string());
+        forwarded.push(view.as_str().to_string());
+    }
 
     if let Some(lens) = args
         .lens
@@ -214,9 +219,11 @@ pub fn build_direct_studio_args(args: &StudioArgs) -> Vec<String> {
         "server".to_string(),
         "--api".to_string(),
         api_url,
-        "--slice".to_string(),
-        args.slice.as_str().to_string(),
     ];
+    if let Some(view) = args.view() {
+        direct.push("--slice".to_string());
+        direct.push(view.as_str().to_string());
+    }
     if let Some(lens) = args
         .lens
         .as_deref()
@@ -273,14 +280,14 @@ pub fn resolve_launch_plan(
             };
         }
         return StudioLaunchPlan::RemoteWasmUrl {
-            web_url: studio_web_url(&api_url, args.slice, args.lens.as_deref()),
+            web_url: studio_web_url(&api_url, args.view(), args.lens.as_deref()),
             reason: "no GUI display detected (WAYLAND_DISPLAY/DISPLAY unset)".to_string(),
         };
     }
 
     if canvas_bin.is_some() {
         return StudioLaunchPlan::RemoteWasmUrl {
-            web_url: studio_web_url(&api_url, args.slice, args.lens.as_deref()),
+            web_url: studio_web_url(&api_url, args.view(), args.lens.as_deref()),
             reason: "enscrive-studio native binary not found on PATH".to_string(),
         };
     }
@@ -435,16 +442,24 @@ mod tests {
     }
 
     #[test]
-    fn default_slice_is_developer_and_default_url_is_local() {
+    fn without_a_view_none_is_passed_on_and_default_url_is_local() {
         let parsed = Wrapper::try_parse_from(["studio"]).expect("parse default studio args");
         assert_eq!(parsed.studio.path, None);
-        assert_eq!(parsed.studio.slice, StudioSlice::Developer);
+        assert_eq!(parsed.studio.slice, None);
         assert_eq!(parsed.studio.lens, None);
         assert_eq!(parsed.studio.url, DEFAULT_STUDIO_URL);
         assert!(!parsed.studio.no_splash);
 
         let forwarded = build_canvas_studio_args(&parsed.studio);
-        assert_eq!(forwarded, vec!["studio", "--slice", "developer"]);
+        assert_eq!(forwarded, ["studio"]);
+        assert_eq!(
+            build_direct_studio_args(&parsed.studio),
+            ["--mode", "server", "--api", DEFAULT_STUDIO_URL]
+        );
+        assert_eq!(
+            studio_web_url(DEFAULT_STUDIO_URL, None, None),
+            "http://127.0.0.1:4173/"
+        );
     }
 
     #[test]
@@ -462,7 +477,7 @@ mod tests {
         ])
         .expect("parse full studio args");
         assert_eq!(parsed.studio.path, Some(PathBuf::from("/tmp/workspace")));
-        assert_eq!(parsed.studio.slice, StudioSlice::Code);
+        assert_eq!(parsed.studio.slice, Some(StudioSlice::Code));
         assert_eq!(parsed.studio.lens.as_deref(), Some("api"));
         assert_eq!(parsed.studio.url, "http://127.0.0.1:4199");
         assert!(parsed.studio.no_splash);
@@ -487,14 +502,14 @@ mod tests {
 
         let dev_alias =
             Wrapper::try_parse_from(["studio", "--slice", "dev"]).expect("parse dev alias");
-        assert_eq!(dev_alias.studio.slice, StudioSlice::Developer);
+        assert_eq!(dev_alias.studio.slice, Some(StudioSlice::Developer));
 
         let doc_alias = Wrapper::try_parse_from(["studio", "-s", "doc"]).expect("parse doc alias");
-        assert_eq!(doc_alias.studio.slice, StudioSlice::Docs);
+        assert_eq!(doc_alias.studio.slice, Some(StudioSlice::Docs));
 
         let canvas =
             Wrapper::try_parse_from(["studio", "--slice", "canvas"]).expect("parse canvas slice");
-        assert_eq!(canvas.studio.slice, StudioSlice::Canvas);
+        assert_eq!(canvas.studio.slice, Some(StudioSlice::Canvas));
 
         assert!(Wrapper::try_parse_from(["studio", "--slice", "invalid"]).is_err());
     }
