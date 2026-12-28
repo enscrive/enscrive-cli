@@ -1150,6 +1150,60 @@ class WholeInstallerTests(unittest.TestCase):
             f"  version v1, in {folder}",
         ])
 
+    def test_a_studio_that_is_open_in_the_old_version_is_named(self):
+        # A program under this name that stays open until its input ends; a script would run as its shell.
+        window = Path(shutil.which("bash")).read_bytes()
+
+        def version(name: str) -> dict[str, bytes]:
+            return self._of(name) | {"enscrive-studio": window + name.encode()}
+
+        def says(name: str) -> str:
+            return (f"Studio is still open in the old version. Save what you are writing, close Studio, "
+                    f"and open it again to use {name}.")
+
+        def installed(name: str, again: str = "") -> list[str]:
+            """The last two lines, of this version or of a list that only has another number."""
+            proc, _ = self._install(self._serve(version=again or name, fixtures=version(name))[0])
+            self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+            return proc.stdout.splitlines()[-2:]
+
+        def open_studio(program: Path) -> subprocess.Popen:
+            studio = subprocess.Popen([program, "-c", "echo open; read x; :"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(studio.communicate)
+            self.assertEqual(studio.stdout.readline(), b"open\n")
+            return studio
+
+        prefix = self.tmp / "home" / ".local" / "bin"
+        self.assertNotIn("still open", "".join(installed("v1")))
+        studio = open_studio(prefix / "enscrive-studio")
+        self.assertNotIn("still open", "".join(installed("v1", again="v1b")), "it is the same Studio")
+        self.assertEqual(installed("v2"), ["", says("v2")])
+        # Whoever types the line again has the newest version, and the old one is still open.
+        self.assertEqual(installed("v2"), ["", says("v2")])
+        studio.communicate()
+        self.assertIn("Nothing was changed.", installed("v2")[-1])
+        # The new one is open: nothing to say. One of somebody else's folder is no business of ours.
+        new = open_studio(prefix / "enscrive-studio")
+        other = self.tmp / "elsewhere" / "enscrive-studio"
+        other.parent.mkdir()
+        shutil.copy(prefix.parent / "share/enscrive/studio-releases/v1/enscrive-studio", other)
+        open_studio(other)
+        self.assertIn("Nothing was changed.", installed("v2")[-1])
+        new.communicate()
+
+    def test_a_plain_studio_from_before_the_folders_is_named_too(self):
+        prefix = self.tmp / "home" / ".local" / "bin"
+        prefix.mkdir(parents=True)
+        plain = prefix / "enscrive-studio"
+        shutil.copy(shutil.which("bash"), plain)
+        plain.chmod(0o755)
+        studio = subprocess.Popen([plain, "-c", "echo open; read x; :"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(studio.communicate)
+        self.assertEqual(studio.stdout.readline(), b"open\n")
+        proc, _ = self._install(self._serve(version="v2")[0])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Studio is still open in the old version.", proc.stdout.splitlines()[-1])
+
     def test_the_size_counts_a_cosign_that_has_to_come_too(self):
         big = dict(self.fixtures)
         big["enscrive-canvas"] += b"#" * 2_400_000
