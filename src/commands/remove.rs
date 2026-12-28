@@ -3,6 +3,7 @@
 //! names in `<home>/.local/bin` that lead through `current`, Studio's entry in the menu, and one
 //! line in a shell profile. What a person made or wrote stays.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -32,14 +33,15 @@ pub struct RemoveArgs {
 /// Where the installer put the programs.
 struct Installed {
     releases: PathBuf,
-    /// Folders in which its names may lie: beside the programs, and in the person's home. Two,
-    /// when `~/.local/share` is a link to somewhere else.
+    /// The folders in which its names were found, and no other: beside a second installation this
+    /// one must not touch what belongs to that.
     bins: Vec<PathBuf>,
 }
 
 impl Installed {
-    /// From the file of the running program, never from a guess.
-    fn of(program: &Path, home: Option<&Path>) -> Option<Self> {
+    /// From the file of the running program, never from a guess. `places` are folders where its
+    /// names may lie; only those count in which some do.
+    fn of(program: &Path, places: impl IntoIterator<Item = PathBuf>) -> Option<Self> {
         let releases = program.parent()?.parent()?;
         if !releases.ends_with("enscrive/studio-releases")
             || !releases.join("current/list.json").is_file()
@@ -47,37 +49,29 @@ impl Installed {
             return None;
         }
         let beside = releases.parent()?.parent()?.with_file_name("bin");
-        let mut bins: Vec<PathBuf> = [Some(beside), home.map(|home| home.join(".local/bin"))]
-            .into_iter()
-            .flatten()
+        let mut bins: Vec<PathBuf> = std::iter::once(beside)
+            .chain(places)
             .filter_map(|bin| fs::canonicalize(bin).ok())
             .collect();
         bins.sort();
         bins.dedup();
+        bins.retain(|bin| {
+            leading_into(bin, |to| to.starts_with(releases))
+                .next()
+                .is_some()
+        });
         Some(Self {
             releases: releases.to_path_buf(),
             bins,
         })
     }
 
-    /// The links in `bins` that lead into this installation: by where they lead, not by their
-    /// letters. One whose program is gone counts by the folder it names.
     fn names(&self) -> Vec<PathBuf> {
-        let leads_into = |name: &PathBuf| {
-            let Ok(to) = fs::read_link(name) else {
-                return false;
-            };
-            let to = name.parent().map_or(to.clone(), |bin| bin.join(&to));
-            fs::canonicalize(&to)
-                .or_else(|_| fs::canonicalize(to.parent().unwrap_or(&to)))
-                .is_ok_and(|to| to.starts_with(&self.releases))
-        };
+        let ours = |to: &Path| to.starts_with(&self.releases);
         let mut names: Vec<PathBuf> = self
             .bins
             .iter()
-            .flat_map(|bin| fs::read_dir(bin).into_iter().flatten().flatten())
-            .map(|entry| entry.path())
-            .filter(leads_into)
+            .flat_map(|bin| leading_into(bin, ours))
             .collect();
         names.sort();
         names
@@ -99,6 +93,39 @@ impl Installed {
                     .then_some((pid, name))
             })
             .collect()
+    }
+
+    /// How many terminals the service keeps in which something runs. Its own `list` would start a
+    /// service where none is; the kernel knows it: each terminal is a line end that it holds open.
+    fn terminals(&self) -> usize {
+        let numbers = |pid: u32| {
+            let info = fs::read_dir(format!("/proc/{pid}/fdinfo"));
+            info.into_iter().flatten().flatten().filter_map(|entry| {
+                let words = fs::read_to_string(entry.path()).ok()?;
+                let line = words.lines().find_map(|l| l.strip_prefix("tty-index:"))?;
+                line.trim().parse::<u64>().ok()
+            })
+        };
+        let held: HashSet<u64> = self
+            .running()
+            .iter()
+            .filter(|(_, name)| name == TERMINALS)
+            .flat_map(|(pid, _)| numbers(*pid))
+            .collect();
+        // The terminal of each living process: the kernel's number for "pts/N" is 136 to 143 and
+        // the low byte of N, with the rest of N above both.
+        let used = fs::read_dir("/proc").into_iter().flatten().flatten();
+        let used: HashSet<u64> = used
+            .filter_map(|entry| {
+                let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+                let words: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+                let tty: u64 = words.get(4)?.parse().ok()?;
+                let (major, minor) = (tty >> 8 & 0xfff, tty & 0xff | tty >> 12 & 0xfff00);
+                (words[0] != "Z" && (136..144).contains(&major))
+                    .then(|| (major - 136) << 20 | minor)
+            })
+            .collect();
+        held.intersection(&used).count()
     }
 
     fn runs(&self, name: &str) -> bool {
@@ -154,6 +181,33 @@ impl Installed {
     }
 }
 
+/// The links in `bin` that lead to where `wanted` says: by where they lead, not by their letters.
+/// One whose program is gone counts by the folder it names.
+fn leading_into(bin: &Path, wanted: impl Fn(&Path) -> bool) -> impl Iterator<Item = PathBuf> {
+    let leads = move |name: &PathBuf| {
+        let Ok(to) = fs::read_link(name) else {
+            return false;
+        };
+        let to = name.parent().map_or(to.clone(), |bin| bin.join(&to));
+        fs::canonicalize(&to)
+            .or_else(|_| fs::canonicalize(to.parent().unwrap_or(&to)))
+            .is_ok_and(|to| wanted(&to))
+    };
+    fs::read_dir(bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(leads)
+}
+
+/// The folder in a line that has the form in which the installer writes it.
+fn folder_in(line: &str) -> Option<&str> {
+    line.strip_prefix("export PATH=\"")?
+        .strip_suffix(MARK)?
+        .strip_suffix(":$PATH\" ")
+}
+
 /// What is still there afterwards.
 #[derive(Default)]
 struct Left {
@@ -173,13 +227,23 @@ fn leave_path(profile: &Path, bins: &[PathBuf], left: &mut Left) {
     let Ok(text) = fs::read(&profile) else {
         return;
     };
-    let end = format!(":$PATH\" {MARK}");
     // The installer writes the folder as the person's home names it, and that may be a link.
     let written_by_us = |line: &str| {
-        line.strip_prefix("export PATH=\"")
-            .and_then(|line| line.strip_suffix(end.as_str()))
+        folder_in(line)
             .and_then(|dir| fs::canonicalize(dir).ok())
             .is_some_and(|dir| bins.contains(&dir))
+    };
+    // Untouched, and of a second installation: it is not ours, and nobody changed it.
+    let of_another = |line: &str| {
+        let installed = |to: &Path| {
+            to.ancestors()
+                .any(|dir| dir.ends_with("enscrive/studio-releases"))
+        };
+        folder_in(line).is_some_and(|dir| {
+            let dir = Path::new(dir);
+            !fs::canonicalize(dir).is_ok_and(|dir| bins.contains(&dir))
+                && leading_into(dir, installed).next().is_some()
+        })
     };
     let mut opens_a_block = false;
     let lines: Vec<(&[u8], bool)> = text
@@ -208,7 +272,7 @@ fn leave_path(profile: &Path, bins: &[PathBuf], left: &mut Left) {
         }
         number += 1;
         let words = String::from_utf8_lossy(line);
-        if words.contains(MARK) {
+        if words.contains(MARK) && !of_another(words.trim_end_matches('\n')) {
             let list = if ours {
                 &mut left.ours
             } else {
@@ -262,6 +326,23 @@ fn typed_in_studio(running: &[(u32, String)]) -> bool {
         .any(|above| running.iter().any(|(pid, _)| *pid == above))
 }
 
+/// Where names of an installation may lie: in the person's home, on the path, where this one was
+/// called, and in the folders that the installer's lines name (`--prefix`).
+fn places(home: Option<&Path>, profiles: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = home.iter().map(|home| home.join(".local/bin")).collect();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    all.extend(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
+    let called = std::env::args_os().next().map(PathBuf::from);
+    all.extend(called.and_then(|name| Some(name.parent()?.to_path_buf())));
+    for profile in profiles {
+        let text = fs::read(profile).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        all.extend(text.lines().filter_map(folder_in).map(PathBuf::from));
+    }
+    all.retain(|dir| dir.is_absolute());
+    all
+}
+
 fn profiles(home: Option<&Path>) -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> = home
         .iter()
@@ -288,10 +369,11 @@ fn menu_entry(home: Option<&Path>, installed: &Installed) -> Option<PathBuf> {
 pub fn run(args: &RemoveArgs) -> Result<(), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let home = home.as_deref();
+    let profiles = profiles(home);
     let installed = std::env::current_exe()
         .and_then(fs::canonicalize)
         .ok()
-        .and_then(|program| Installed::of(&program, home))
+        .and_then(|program| Installed::of(&program, places(home, &profiles)))
         .ok_or(
             "This enscrive was not put here by the installer, so it cannot be removed this way.",
         )?;
@@ -309,6 +391,15 @@ pub fn run(args: &RemoveArgs) -> Result<(), String> {
         println!("  {}", name.display());
     }
     println!("\nYour projects, your keys and what you wrote in Studio stay where they are.");
+    match installed.terminals() {
+        0 => {}
+        1 => println!(
+            "1 terminal is still running in Studio. It will be closed, with whatever runs in it."
+        ),
+        many => println!(
+            "{many} terminals are still running in Studio. They will be closed, with whatever runs in them."
+        ),
+    }
     if !args.yes {
         if !io::stdin().is_terminal() {
             return Err("Nothing was removed. Add --yes to remove it without a question.".into());
@@ -322,14 +413,10 @@ pub fn run(args: &RemoveArgs) -> Result<(), String> {
             return Ok(());
         }
     }
-    let had_terminals = installed.runs(TERMINALS);
     if !installed.close(Duration::from_secs(20)) {
         return Err(STILL_OPEN.into());
     }
-    if had_terminals {
-        println!("The terminals that Studio kept running are closed now.");
-    }
-    let left = installed.remove(&profiles(home), menu_entry(home, &installed).as_deref());
+    let left = installed.remove(&profiles, menu_entry(home, &installed).as_deref());
     if !left.changed.is_empty() {
         println!("This line was changed after the installer wrote it, so it was left alone:");
         for line in &left.changed {

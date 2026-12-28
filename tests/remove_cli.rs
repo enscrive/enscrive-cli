@@ -120,7 +120,7 @@ fn everything_of_the_installer_goes_and_nothing_else() {
     assert!(
         code == Some(0)
             && said.contains("Enscrive is removed.")
-            && said.contains("The terminals that Studio kept running are closed now."),
+            && !said.contains("still running in Studio"),
         "{said}"
     );
     assert!(!said.contains("left alone"), "{said}");
@@ -278,4 +278,70 @@ fn what_could_not_be_removed_is_named_and_it_does_not_say_removed() {
             "{said}"
         );
     }
+}
+
+/// `script` stands for the terminal service: it holds a terminal in which something runs.
+#[test]
+fn running_terminals_are_counted_before_the_question() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, releases) = installed(tmp.path());
+    place(
+        Path::new("/usr/bin/script"),
+        &releases.join("v1/enscrive-sessiond"),
+    );
+    let mut terminals: Vec<_> = (0..2)
+        .map(|_| {
+            Command::new(releases.join("v1/enscrive-sessiond"))
+                .args(["-q", "-c", "sleep 60", "/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (_, two) = remove(&home, &[]);
+    let _ = terminals[0].kill();
+    let _ = terminals[0].wait();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (_, one) = remove(&home, &[]);
+    let last = std::thread::spawn(move || terminals[1].wait().unwrap());
+    let (code, said) = remove(&home, &["--yes"]);
+    last.join().unwrap();
+    assert!(two.contains("2 terminals are still running in Studio. They will be closed, with whatever runs in them."), "{two}");
+    assert!(
+        one.contains(
+            "1 terminal is still running in Studio. It will be closed, with whatever runs in it."
+        ),
+        "{one}"
+    );
+    assert!(code == Some(0) && !releases.exists(), "{said}");
+}
+
+#[test]
+fn a_second_installation_keeps_its_programs_and_its_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, releases) = installed(tmp.path());
+    let other = home.join("other");
+    let (theirs, bin) = (
+        other.join("share/enscrive/studio-releases"),
+        other.join("bin"),
+    );
+    fs::create_dir_all(theirs.join("v1")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    place(Path::new("/bin/sh"), &theirs.join("v1/enscrive"));
+    symlink(theirs.join("v1"), theirs.join("current")).unwrap();
+    symlink(theirs.join("current/enscrive"), bin.join("enscrive")).unwrap();
+    let mine = line(&home);
+    let second = mine.replace("/.local/bin", "/other/bin");
+    // Called by the person who has both on the path; the profile names both folders.
+    fs::write(home.join(".bashrc"), format!("{second}\n{mine}\n")).unwrap();
+    let (code, said) = remove(&home, &["--yes"]);
+    assert!(code == Some(0) && !releases.exists(), "{said}");
+    assert_eq!(
+        fs::read_to_string(home.join(".bashrc")).unwrap(),
+        format!("{second}\n")
+    );
+    assert!(!said.contains("other/bin"), "nobody changed it: {said}");
+    assert!(theirs.join("v1/enscrive").exists() && bin.join("enscrive").exists());
 }
