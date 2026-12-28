@@ -79,33 +79,78 @@ fn window_is_there(child: u32, is_window: bool) -> bool {
 }
 
 /// Windows ends a Linux inside it (WSL) some seconds after the last thing in it that was started from Windows, whatever
-/// else runs there. A terminal is such a thing, and Studio in a session of its own is not. So something of Windows waits
-/// here until `child` has ended. False: Windows did not do it.
-fn linux_stays(child: u32) -> bool {
-    let Some(linux) = std::env::var_os("WSL_DISTRO_NAME").filter(|name| !name.is_empty()) else {
-        return true;
+/// else runs there. A terminal is such a thing, and Studio in a session of its own is not. So this program, started by
+/// Windows, waits here too ([`wait_for_all`]).
+enum Linux {
+    /// A computer of its own.
+    Stays,
+    KeptBy(Child),
+    EndsWithTheTerminal,
+}
+
+impl Linux {
+    fn keep(studio: u32) -> Self {
+        let Some(linux) = std::env::var_os("WSL_DISTRO_NAME").filter(|name| !name.is_empty())
+        else {
+            return Self::Stays;
+        };
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let fixed = ["/mnt/c/Program Files/WSL", "/mnt/c/Windows/System32"].map(PathBuf::from);
+        let wslg = std::env::split_paths(&path)
+            .chain(fixed)
+            .map(|dir| dir.join("wslg.exe"))
+            .find(|file| file.is_file());
+        let (Some(wslg), Ok(me)) = (wslg, std::env::current_exe()) else {
+            return Self::EndsWithTheTerminal;
+        };
+        // wslg.exe and not wsl.exe: it opens no black window.
+        let mut keeper = Command::new(wslg);
+        keeper.arg("-d").arg(linux).arg("--").arg(me);
+        keeper.args(["studio", "--waits-for", &studio.to_string()]);
+        keeper.stdin(Stdio::null()).stdout(Stdio::null());
+        keeper.stderr(Stdio::null());
+        match in_a_session_of_its_own(&mut keeper).spawn() {
+            Ok(keeper) => Self::KeptBy(keeper),
+            Err(_) => Self::EndsWithTheTerminal,
+        }
+    }
+
+    fn stays(&mut self) -> bool {
+        match self {
+            Self::Stays => true,
+            Self::KeptBy(keeper) => matches!(keeper.try_wait(), Ok(None)),
+            Self::EndsWithTheTerminal => false,
+        }
+    }
+}
+
+/// Until Studio has ended, and the terminal service too: an agent works on there when the window is closed.
+pub fn wait_for_all(studio: u32) {
+    let began = |pid: u32| {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_name: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        (after_name.first() != Some(&"Z")).then(|| after_name.get(19).map(|t| t.to_string()))?
     };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let fixed = ["/mnt/c/Program Files/WSL", "/mnt/c/Windows/System32"].map(PathBuf::from);
-    let Some(wslg) = std::env::split_paths(&path)
-        .chain(fixed)
-        .map(|dir| dir.join("wslg.exe"))
-        .find(|file| file.is_file())
-    else {
-        return false;
-    };
-    // wslg.exe and not wsl.exe: it opens no black window.
-    let mut keeper = Command::new(wslg);
-    keeper.arg("-d").arg(linux);
-    keeper.args(["--", "/usr/bin/tail", &format!("--pid={child}")]);
-    keeper.args(["-f", "/dev/null"]);
-    keeper.stdin(Stdio::null()).stdout(Stdio::null());
-    keeper.stderr(Stdio::null());
-    let Ok(mut keeper) = in_a_session_of_its_own(&mut keeper).spawn() else {
-        return false;
-    };
-    std::thread::sleep(Duration::from_secs(2));
-    matches!(keeper.try_wait(), Ok(None))
+    let same = began(studio);
+    while (same.is_some() && began(studio) == same) || service_runs() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The terminal service of this home folder.
+fn service_runs() -> bool {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    let mine = [b"HOME=", home.as_encoded_bytes()].concat();
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let of = |file| fs::read(entry.path().join(file)).unwrap_or_default();
+            // The system keeps 15 signs of a name. Of a program that has ended, or is not ours, it gives no surroundings.
+            of("comm") == b"enscrive-sessio\n"
+                && of("environ").split(|b| *b == 0).any(|v| v == mine)
+        })
 }
 
 fn in_a_session_of_its_own(cmd: &mut Command) -> &mut Command {
@@ -152,6 +197,7 @@ pub fn start(cmd: &mut Command, is_window: bool) -> Option<io::Result<i32>> {
 fn follow(mut child: Child, is_window: bool, written: &mut File, place: &Path) -> io::Result<i32> {
     let began = Instant::now();
     let mut stands_since = None;
+    let mut linux = None;
     loop {
         if let Some(status) = child.try_wait()? {
             show_new(written);
@@ -165,8 +211,10 @@ fn follow(mut child: Child, is_window: bool, written: &mut File, place: &Path) -
             unsafe { libc::kill(-(child.id() as libc::pid_t), asked) };
         }
         if window_is_there(child.id(), is_window) {
+            // Begun with the window, so that Windows has had all this time to fail.
+            let linux = linux.get_or_insert_with(|| Linux::keep(child.id()));
             if stands_since.get_or_insert_with(Instant::now).elapsed() >= STANDS {
-                if linux_stays(child.id()) {
+                if linux.stays() {
                     println!(
                         "Enscrive Studio is open. It stays open when you close this terminal."
                     );
