@@ -222,7 +222,7 @@ pub fn run(args: &RemoveArgs) -> Result<(), String> {
         )?;
     let running = installed.running();
     if typed_in_studio(&running) {
-        return Err("This terminal belongs to Enscrive Studio, which has to be closed for this. Type the line in another terminal. Nothing was removed.".into());
+        return Err("You are typing this in a terminal of Enscrive Studio, which has to be closed first. Type the line in another terminal. Nothing was removed.".into());
     }
     println!(
         "This removes Enscrive Studio, Enscrive Code, Enscrive Docs and enscrive from this computer:"
@@ -256,7 +256,7 @@ pub fn run(args: &RemoveArgs) -> Result<(), String> {
         .map_err(|e| format!("Not everything could be removed: {e}"))?;
     println!("Enscrive is removed. To have it again:\n\n  {SUITE_INSTALL_COMMAND}");
     if !left.is_empty() {
-        println!("\nThis line was changed since the installer wrote it, so it is still there:");
+        println!("\nThis line was changed after the installer wrote it, so it was left alone:");
         for line in left {
             println!("  {line}");
         }

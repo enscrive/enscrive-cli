@@ -102,7 +102,7 @@ fn everything_of_the_installer_goes_and_nothing_else() {
             && said.contains("Studio is open. It is closed"),
         "{said}"
     );
-    assert!(!said.contains("still there"), "{said}");
+    assert!(!said.contains("left alone"), "{said}");
     assert!(!reaper.join().unwrap().success());
     assert!(!releases.exists());
     assert_eq!(
@@ -134,7 +134,7 @@ fn a_changed_line_is_left_and_named() {
     let (code, said) = remove(&home, &["--yes"]);
     assert!(
         code == Some(0)
-            && said.contains("so it is still there:")
+            && said.contains("so it was left alone:")
             && said.contains(&changed)
             && said.contains(".zshrc, line 1:"),
         "{said}"
