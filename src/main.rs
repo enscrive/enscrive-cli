@@ -314,7 +314,7 @@ enum Commands {
         sub: LicenseSubcommand,
     },
 
-    /// Execute or explain read-only EnscriveQL queries (Gear 1 deterministic or opt-in Gear 2 INFER)
+    /// Execute or explain read-only EnscriveQL queries (INFER in Studio only)
     Ql(unified_cli::QlArgs),
 
     /// Manage environments, diffs, internal CI promotions, rollbacks, and GDPR Semantic Twins

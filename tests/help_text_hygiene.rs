@@ -242,3 +242,12 @@ fn scanner_catches_what_it_claims_to() {
     assert!(violations("through /v1/agents").is_empty());
     assert!(violations("clamped to 1..=200").is_empty());
 }
+
+/// The server refuses `USING VOICE`, and `INFER` too, which only Studio answers (`--canvas`).
+#[test]
+fn the_help_of_ql_promises_only_what_is_answered() {
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_enscrive")).args(["ql", "--help"]).output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("(SELECT / FROM / FOLLOW / NEURAL_MATCH; INFER in Studio only)"), "{help}");
+    assert!(!help.contains("USING VOICE"), "{help}");
+}

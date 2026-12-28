@@ -287,14 +287,14 @@ fn base_headers(env: Option<&str>) -> Vec<(&'static str, String)> {
 /// Arguments for `enscrive ql`.
 #[derive(Args, Debug, Clone)]
 pub struct QlArgs {
-    /// Read-only EnscriveQL statement (SELECT / FROM / FOLLOW / USING VOICE / NEURAL_MATCH / INFER)
+    /// Read-only EnscriveQL statement (SELECT / FROM / FOLLOW / NEURAL_MATCH; INFER in Studio only)
     pub query: String,
 
     /// Preview execution plan and exact picodollar cost at 0 pico without executing
     #[arg(long)]
     pub explain: bool,
 
-    /// Explicitly opt in to metered Gear 2 INFER(...) shadow columns (defaults to Gear 1)
+    /// Explicitly opt in to metered Gear 2 INFER(...) shadow columns (Studio only; defaults to Gear 1)
     #[arg(long = "allow-infer")]
     pub allow_infer: bool,
 
