@@ -152,7 +152,8 @@ mutations, synchronous neural search" stance.
 2. `--metadata k=v` repeats are parsed by `parse_metadata_filters` (rejects
    non-`k=v` with "expected key=value").
 3. `POST /v1/search` (`main.rs:3448`), synchronous; the response `data` is
-   emitted directly.
+   emitted directly. `data.may_be_incomplete: true` also prints "There may be
+   more matches than shown" on stderr.
 
 The only client-side defaults sent are **UX** values — `limit = 10`,
 `include_vectors = false`, `extended_results = false`. **No model, voice, or

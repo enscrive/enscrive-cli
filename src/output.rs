@@ -137,9 +137,21 @@ impl CliResponse {
         )
     }
 
+    /// A search says when a filter left fewer results than were asked for and
+    /// not everything was looked at (DEV-72).
+    fn note(&self) -> Option<&'static str> {
+        let data = self.data.as_ref().filter(|_| self.ok)?;
+        (data.get("may_be_incomplete")?.as_bool()?)
+            .then_some("There may be more matches than shown. A narrower filter or a higher --limit can bring more.")
+    }
+
     /// Print and exit with the appropriate code.
     pub fn emit(self, format: OutputFormat) -> ! {
         let code = self.exit_code;
+        // On stderr in both formats: stdout stays one JSON document.
+        if let Some(note) = self.note() {
+            eprintln!("{note}");
+        }
         match format {
             OutputFormat::Json => {
                 println!(

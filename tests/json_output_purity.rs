@@ -23,6 +23,15 @@ use std::process::Command;
 /// shapes are deliberately uninteresting: this test asserts on stdout
 /// framing, not on any endpoint's contract.
 fn spawn_mock() -> u16 {
+    // `status: "completed"` matters: it makes the job-polling path
+    // (`ingest documents`, eval runs) reach a terminal state on its
+    // first tick instead of looping to its deadline. Those commands
+    // render per-tick progress, which is exactly the output that
+    // must land on stderr rather than stdout.
+    spawn_mock_with(br#"{"ok":true,"status":"completed","items":[],"results":[],"data":{},"corpora":[],"job_id":"j-1","id":"x-1"}"#)
+}
+
+fn spawn_mock_with(body: &'static [u8]) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let port = listener.local_addr().unwrap().port();
 
@@ -31,12 +40,6 @@ fn spawn_mock() -> u16 {
             let Ok(mut stream) = stream else { continue };
             let mut buf = [0u8; 8192];
             let _ = stream.read(&mut buf);
-            // `status: "completed"` matters: it makes the job-polling path
-            // (`ingest documents`, eval runs) reach a terminal state on its
-            // first tick instead of looping to its deadline. Those commands
-            // render per-tick progress, which is exactly the output that
-            // must land on stderr rather than stdout.
-            let body = br#"{"ok":true,"status":"completed","items":[],"results":[],"data":{},"corpora":[],"job_id":"j-1","id":"x-1"}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -190,6 +193,40 @@ fn json_mode_stdout_is_exactly_one_json_document() {
         "--output json must emit exactly one JSON document on stdout:\n\n{}",
         impure.join("\n\n")
     );
+}
+
+/// DEV-72: a search that may lack some matches says so to a person on stderr
+/// and to a program in the answer, and stays a success.
+#[test]
+fn dev72_a_search_that_may_lack_matches_says_so() {
+    let config_home = tempfile::tempdir().expect("tempdir");
+    for (body, told) in [
+        (br#"{"results":[],"may_be_incomplete":true}"#.as_slice(), true),
+        (br#"{"results":[],"may_be_incomplete":false}"#.as_slice(), false),
+        // An older server leaves the field out.
+        (br#"{"results":[]}"#.as_slice(), false),
+    ] {
+        let endpoint = format!("http://127.0.0.1:{}", spawn_mock_with(body));
+        for (format, search) in [
+            ("json", vec!["search", "--query", "q"]),
+            ("human", vec!["search", "--query", "q"]),
+            ("json", vec!["voices", "search", "--query", "q", "--voice-id", "v-1"]),
+        ] {
+            let output = Command::new(binary())
+                .args(["--output", format, "--endpoint", &endpoint, "--api-key", "k"])
+                .args(&search)
+                .env("XDG_CONFIG_HOME", config_home.path())
+                .env_remove("ENSCRIVE_PROFILE")
+                .output()
+                .expect("run enscrive");
+            let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success(), "{search:?}: {out}{err}");
+            assert_eq!(err.contains("There may be more matches than shown."), told, "{search:?}: {err}");
+            let answer: serde_json::Value = serde_json::from_str(&out).expect("one JSON document on stdout");
+            let data = if format == "json" { &answer["data"] } else { &answer };
+            assert_eq!(data["may_be_incomplete"].as_bool().unwrap_or(false), told, "{answer}");
+        }
+    }
 }
 
 /// The complement: a failure must also be machine-readable. An agent that

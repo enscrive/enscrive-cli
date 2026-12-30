@@ -374,6 +374,8 @@ On failure:
 }
 ```
 
+For `enscrive search` and `enscrive voices search`, `data.may_be_incomplete` is `true` when a filter left fewer results than you asked for and the search did not look at everything. **There may be more matches than shown**; a narrower filter or a higher `--limit` can bring more. The exit code stays `0`, and the same sentence is printed on stderr. Servers older than this field leave it out.
+
 Exit codes: `0` success, `1` bug, `2` unsupported, `3` config error, `4` plan required, `5` confirmation required.
 
 `3` (`FAIL_CONFIG`) covers a bad argument *and* an endpoint the CLI could not
