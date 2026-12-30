@@ -88,6 +88,7 @@ INSECURE=0
 LOCAL=0
 CLI_ONLY=0
 MODIFY_PATH=1
+OLDER=0
 # What one installation is made of. All of it is checked and put in place, or nothing.
 EVERYTHING="enscrive enscrive-canvas enscrive-studio enscrive-sessiond enscrive-code enscrive-docs"
 
@@ -102,6 +103,7 @@ for arg in "$@"; do
         --suite)      ;; # what older programs told people to type; it is the normal case now
         --cli-only)   CLI_ONLY=1 ;;
         --no-modify-path) MODIFY_PATH=0 ;;
+        --older)      OLDER=1 ;;
         --local)      LOCAL=1 ;;
         --insecure)   INSECURE=1 ;;
         --help|-h)
@@ -114,6 +116,7 @@ Options:
   --manifest-url=<url>  Override manifest URL (for testing/CI)
   --no-modify-path      Do not add the install directory to your PATH
   --cli-only            Install only the command line program, for servers and CI
+  --older               Install what is offered also where a program here is newer
   --local               Accept an unsigned locally built binary ONLY when the
                         manifest URL host is strictly localhost, 127.0.0.1, or
                         [::1] (SHA-256 checksum is still verified)
@@ -856,6 +859,23 @@ if [ "$CLI_ONLY" -eq 0 ] && is_here; then
     echo "You have the newest version, $(version_in "$RELEASES/current/list.json"). Nothing was changed."
     say_when_studio_is_old
     exit 0
+fi
+
+# A list can be older than what is here: it was set back, or somebody got a version that is not in it yet. Then it would
+# take the newer program away, and an older Studio cannot open what a newer one has saved. Each address names its day.
+day_of() {
+    extract_binary_field "$1" "$2" "$TARGET" "url" 2>/dev/null | sed -n 's#.*/\(v[0-9]\{8\}-[0-9]\{4\}\)[^/]*/.*#\1#p'
+}
+if [ "$CLI_ONLY$OLDER" = 00 ] && [ -f "$RELEASES/current/list.json" ]; then
+    for _part in $EVERYTHING; do
+        _here="$(day_of "$RELEASES/current/list.json" "$_part")" && _offered="$(day_of "$MANIFEST_PATH" "$_part")" || continue
+        [ -n "$_here" ] && [ -n "$_offered" ] || continue
+        if [ "$(echo "$_here" | tr -d v-)" -gt "$(echo "$_offered" | tr -d v-)" ]; then
+            echo "$(name_of "$_part") on this computer is newer ($_here) than the one offered here ($_offered). Nothing was changed."
+            echo "To install the older one all the same, end the line with: | sh -s -- --older"
+            exit 0
+        fi
+    done
 fi
 
 if [ "$INSECURE" -eq 1 ]; then
