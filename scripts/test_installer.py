@@ -919,7 +919,8 @@ class WholeInstallerTests(unittest.TestCase):
         return {name: data + f"# {version}\n".encode() for name, data in self.fixtures.items()}
 
     def _serve(self, *, leave_out: str = "", version: str = "v1", wrong: str = "", elsewhere: str = "",
-               fixtures: dict[str, bytes] | None = None, indent: int | None = None, archive: bytes | None = None):
+               fixtures: dict[str, bytes] | None = None, indent: int | None = None, archive: bytes | None = None,
+               releases: dict[str, str] | None = None):
         """A list and its files on localhost. Returns (address of the list, what was asked for)."""
         routes: dict[str, tuple[int, bytes, dict[str, str]]] = {}
         httpd, hits = _start_fixture_server(routes)
@@ -928,7 +929,7 @@ class WholeInstallerTests(unittest.TestCase):
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         entries = {}
         for name, data in (fixtures or self.fixtures).items():
-            path = f"/{name}"
+            path = f"/releases/dev/{releases[name]}/{TEST_TARGET}/{name}" if releases else f"/{name}"
             if name == "enscrive-code" and archive is not None:
                 data, path = archive, f"/{name}.tar.gz"
             routes[path] = (200, data, {})
@@ -1041,6 +1042,49 @@ class WholeInstallerTests(unittest.TestCase):
         self.assertNotEqual((releases / "current").resolve(), releases / "v2")
         self.assertEqual((releases / "previous").resolve(), releases / "v2")
         self.assertEqual([p.name for p in releases.iterdir() if p.name.startswith(".")], [])
+
+    def test_a_list_that_is_older_than_what_is_here_changes_nothing(self):
+        def offered(list_version: str, **other: str) -> tuple[str, list[str]]:
+            """A list that has all parts from the same day, but for the ones that are named."""
+            days = {name: "v20261228-1142" for name in self.fixtures}
+            days |= {name.replace("_", "-"): day for name, day in other.items()}
+            fixtures = {name: data + f"# {days[name]}\n".encode() for name, data in self.fixtures.items()}
+            return self._serve(version=list_version, fixtures=fixtures, releases=days, indent=2)
+
+        def studio(day: str) -> dict[str, str]:
+            return dict.fromkeys(("enscrive_canvas", "enscrive_studio", "enscrive_sessiond"), day)
+
+        # The enscrive command is newer too: Studio is what is named, for there something can be lost.
+        proc, prefix = self._install(offered("l1", enscrive="v20261230-0700", **studio("v20261230-0629"))[0])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        current = (prefix.parent / "share" / "enscrive" / "studio-releases" / "current")
+        self.assertEqual(current.resolve().name, "l1")
+        # The list was named later, and it has something newer too; still it would take the newer Studio away.
+        for without in (set(), {"python3"}, {"python3", "jq"}):
+            manifest, hits = offered("l2", enscrive_code="v20261229-2322", **studio("v20261227-2014"))
+            proc, _ = self._install(manifest, omit_tools=without)
+            self.assertEqual((proc.returncode, proc.stderr), (0, ""), without)
+            self.assertEqual(proc.stdout.splitlines()[1:], [
+                "Enscrive Studio on this computer is newer (v20261230-0629) than the one offered here (v20261227-2014). "
+                "Nothing was changed.",
+                "To install the older one all the same, end the line with: | sh -s -- --older",
+                "An older Studio may not open what the newer one has saved."])
+            self.assertEqual([h for h in hits if "latest.json" not in str(h)], [])
+            self.assertEqual(current.resolve().name, "l1")
+        # On purpose it goes back.
+        proc, _ = self._install(offered("l2", **studio("v20261227-2014"))[0], "--older")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(current.resolve().name, "l2")
+        # And forward again without a word.
+        proc, _ = self._install(offered("l3", **studio("v20261230-0629"))[0])
+        self.assertEqual((proc.returncode, current.resolve().name), (0, "l3"), proc.stderr)
+        # Only Studio saves what an older one may not open: for another program that is not said.
+        proc, _ = self._install(offered("l4", enscrive_code="v20261227-2014", **studio("v20261230-0629"))[0])
+        self.assertEqual((proc.returncode, current.resolve().name), (0, "l3"), proc.stderr)
+        self.assertEqual(proc.stdout.splitlines()[1:], [
+            "Enscrive Code on this computer is newer (v20261228-1142) than the one offered here (v20261227-2014). "
+            "Nothing was changed.",
+            "To install the older one all the same, end the line with: | sh -s -- --older"])
 
     def test_a_cosign_that_was_brought_stays_through_every_installation(self):
         pin = "ae1ecd212663f3693ad9edf8b1a183900c9a52d3155ba6e354237f9a0f6463fc"

@@ -76,6 +76,10 @@ pub struct StudioArgs {
     /// Skip the Enscrive Studio splash screen on startup
     #[arg(long = "no-splash", default_value_t = false)]
     pub no_splash: bool,
+
+    /// Nothing is opened: wait until this process and the terminal service have ended. Studio starts it for itself.
+    #[arg(long = "waits-for", value_name = "PID", hide = true)]
+    pub waits_for: Option<u32>,
 }
 
 /// Resolved launch plan decided purely from flags, environment, and installed binaries.
@@ -385,6 +389,11 @@ pub fn format_missing_studio_error() -> String {
 
 /// Execute `enscrive studio` and return the process exit status code.
 pub fn run(args: &StudioArgs) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(studio) = args.waits_for {
+        super::outlive::wait_for_all(studio);
+        return 0;
+    }
     let plan = resolve_launch_plan(
         args,
         find_companion_binary("enscrive-canvas"),

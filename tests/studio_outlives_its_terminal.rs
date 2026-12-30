@@ -194,3 +194,168 @@ fn where_no_file_can_be_written_it_runs_here_as_before() {
     assert_eq!(output.status.code(), Some(5), "{}", said(&output));
     assert!(said(&output).contains("here"));
 }
+
+/// Studio in a Linux inside Windows, with this for Windows' own `wslg.exe`. What was said, and the window's number.
+fn in_windows(wslg: &str) -> (tempfile::TempDir, Output, String) {
+    let (home, mut cmd) = made_for_windows(wslg);
+    let output = cmd.output().unwrap();
+    let window = home.path().join("window");
+    let stood = fs::metadata(&window).unwrap().modified().unwrap();
+    let after = stood.elapsed().unwrap();
+    assert!(
+        after < Duration::from_millis(5500),
+        "nothing waits for Windows: {after:?}"
+    );
+    let window = fs::read_to_string(window).unwrap();
+    (home, output, window)
+}
+
+fn made_for_windows(wslg: &str) -> (tempfile::TempDir, Command) {
+    let home = home(
+        "setsid \"$HOME/enscrive-sessiond\" & enscrive-studio",
+        "echo $$ > \"$HOME/window\"; while :; do sleep 0.2; done",
+    );
+    let service = home.path().join("service");
+    fs::write(
+        &service,
+        "#!/bin/sh\necho $$ > \"$HOME/serves\"; while :; do sleep 0.2; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o755)).unwrap();
+    let service_at = home.path().join("enscrive-sessiond");
+    assert!(
+        Command::new("cp")
+            .arg(&service)
+            .arg(&service_at)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let words = home.path().join("words");
+    fs::write(&words, format!("#!/bin/sh\n{wslg}\n")).unwrap();
+    let at = home.path().join("wslg.exe");
+    assert!(
+        Command::new("cp")
+            .arg(&words)
+            .arg(&at)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut cmd = studio(home.path());
+    cmd.env("WSL_DISTRO_NAME", "Ubuntu-26.04");
+    (home, cmd)
+}
+
+fn end(window: &str) {
+    let group = session(window).unwrap_or(i32::MAX);
+    let _ = Command::new("kill")
+        .args(["--", &format!("-{group}")])
+        .status();
+}
+
+/// Windows ends a Linux in which nothing runs that was started from Windows, whatever else runs there.
+#[test]
+fn inside_windows_something_of_windows_waits_for_studio_and_then_for_the_terminals() {
+    let (home, output, window) = in_windows(
+        "echo $$ > \"$HOME/keeper\"; echo \"$@\" > \"$HOME/asked\"; shift 3; exec \"$@\"",
+    );
+    let read = |name: &str| fs::read_to_string(home.path().join(name)).unwrap_or_default();
+    let (keeper, asked) = (read("keeper"), read("asked"));
+    let (waits, mine) = (session(&keeper), session(&std::process::id().to_string()));
+    end(&window);
+    std::thread::sleep(Duration::from_secs(4));
+    let waits_for_the_terminals = session(&keeper);
+    end(&read("serves"));
+    let ended = Instant::now();
+    while session(&keeper).is_some() && ended.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(asked.starts_with("-d Ubuntu-26.04 -- "), "{asked:?}");
+    assert!(waits.is_some(), "it waits while Studio runs");
+    assert_ne!(waits, mine, "closing the terminal would end it");
+    assert!(
+        waits_for_the_terminals.is_some(),
+        "an agent works on when the window is closed"
+    );
+    assert_eq!(session(&keeper), None, "it ends with the last of them");
+    let words = said(&output);
+    assert!(
+        words.contains("It stays open when you close this terminal."),
+        "{words}"
+    );
+}
+
+#[test]
+fn inside_windows_nothing_is_promised_when_windows_does_not_help() {
+    let (home, output, window) = in_windows("sleep 3; exit 1");
+    end(&window);
+    end(&fs::read_to_string(home.path().join("serves")).unwrap());
+    let words = said(&output);
+    assert_eq!(output.status.code(), Some(0), "{words}");
+    assert!(
+        words.contains("Leave this terminal open: Studio closes with it.")
+            && !words.contains("stays open"),
+        "{words}"
+    );
+}
+
+#[test]
+fn inside_windows_ctrl_c_reaches_studio_until_the_terminal_is_given_back() {
+    let (home, mut cmd) = made_for_windows("shift 3; exec \"$@\"");
+    let mut child = cmd.spawn().unwrap();
+    let window = home.path().join("window");
+    let began = Instant::now();
+    while fs::read_to_string(&window).unwrap_or_default().is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(10), "no window");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none(), "not given back yet");
+    let pid = child.id().to_string();
+    let asked = Command::new("kill").args(["-INT", &pid]).status();
+    assert!(asked.unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    end(&fs::read_to_string(home.path().join("serves")).unwrap());
+    let window = fs::read_to_string(&window).unwrap();
+    let gone = session(&window).is_none();
+    end(&window);
+    let words = said(&output);
+    assert!(gone, "Ctrl+C has not reached it: {words}");
+    assert_ne!(output.status.code(), Some(0), "{words}");
+    assert!(!words.contains("is open"), "{words}");
+}
+
+/// Studio opened five times leaves five helpers, but not when their windows are closed.
+#[test]
+fn for_the_terminals_one_helper_is_enough() {
+    let (home, _) = made_for_windows("exit 1");
+    let service = Command::new("setsid")
+        .arg(home.path().join("enscrive-sessiond"))
+        .env("HOME", home.path())
+        .spawn();
+    let mut service = service.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let helper = || {
+        let mut cmd = studio(home.path());
+        cmd.args(["--waits-for", &i32::MAX.to_string()]);
+        cmd.spawn().unwrap()
+    };
+    let mut helpers: Vec<_> = (0..3).map(|_| helper()).collect();
+    std::thread::sleep(Duration::from_secs(3));
+    let waiting = |helpers: &mut Vec<std::process::Child>| {
+        let mut waits = helpers.iter_mut().map(|h| h.try_wait().unwrap().is_none());
+        waits.by_ref().filter(|w| *w).count()
+    };
+    let with_the_service = waiting(&mut helpers);
+    end(&fs::read_to_string(home.path().join("serves")).unwrap());
+    let _ = service.wait();
+    std::thread::sleep(Duration::from_secs(3));
+    let after_it = waiting(&mut helpers);
+    for helper in &mut helpers {
+        let _ = helper.kill();
+        let _ = helper.wait();
+    }
+    assert_eq!((with_the_service, after_it), (1, 0));
+}
