@@ -867,12 +867,14 @@ day_of() {
     extract_binary_field "$1" "$2" "$TARGET" "url" 2>/dev/null | sed -n 's#.*/\(v[0-9]\{8\}-[0-9]\{4\}\)[^/]*/.*#\1#p'
 }
 if [ "$CLI_ONLY$OLDER" = 00 ] && [ -f "$RELEASES/current/list.json" ]; then
-    for _part in $EVERYTHING; do
+    # Studio first: of all that is older, it is the one that must be named.
+    for _part in enscrive-canvas enscrive-studio enscrive-sessiond $EVERYTHING; do
         _here="$(day_of "$RELEASES/current/list.json" "$_part")" && _offered="$(day_of "$MANIFEST_PATH" "$_part")" || continue
         [ -n "$_here" ] && [ -n "$_offered" ] || continue
         if [ "$(echo "$_here" | tr -d v-)" -gt "$(echo "$_offered" | tr -d v-)" ]; then
             echo "$(name_of "$_part") on this computer is newer ($_here) than the one offered here ($_offered). Nothing was changed."
             echo "To install the older one all the same, end the line with: | sh -s -- --older"
+            [ "$(name_of "$_part")" != "Enscrive Studio" ] || echo "An older Studio may not open what the newer one has saved."
             exit 0
         fi
     done
