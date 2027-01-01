@@ -2279,7 +2279,7 @@ enum JobsSubcommand {
     /// Cancel a running job
     Cancel(JobsCancelArgs),
 
-    /// Retry failed sub-batches of a batch-set job
+    /// Always refused: a failed load cannot be retried. Send it again
     Retry(JobsRetryArgs),
 
     /// Abandon a failed batch-set job, cleaning up staging corpora
@@ -2364,8 +2364,7 @@ enum BatchSetsSubcommand {
     /// Get details of a specific batch-set
     Get(BatchSetsGetArgs),
 
-    /// Retry a recoverable-failed batch-set (POST /v1/batch-sets/{id}/retry).
-    /// Only valid when the batch-set is in the `failed_recoverable` state.
+    /// Always refused: a failed load cannot be retried. Send it again
     Retry(BatchSetsGetArgs),
 
     /// Abandon a batch-set (POST /v1/batch-sets/{id}/abandon). Invalid for

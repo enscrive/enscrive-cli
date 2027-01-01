@@ -68,7 +68,7 @@ Status: ✅ implemented (CLI command exists + wired to this endpoint) · ⛔ def
 | `jobs list` | GET `/v1/jobs` | ✅ | free | P0 gap closure — client method added this session |
 | `jobs get` | GET `/v1/jobs/{id}` | ✅ | free | P0 gap closure — client method added this session |
 | `jobs cancel` | POST `/v1/jobs/{id}/cancel` | ✅ | free | P0 gap closure — client method added this session |
-| `jobs retry` | POST `/v1/jobs/{id}/retry` | ✅ | free | J-024 Unit 3 Concern 6 — requeue a failed job |
+| `jobs retry` | POST `/v1/jobs/{id}/retry` | ✅ | free | always refused (`retry_not_available`): send the load again |
 | `jobs abandon` | POST `/v1/jobs/{id}/abandon` | ✅ | free | J-024 Unit 3 Concern 6 — mark a failed job as abandoned |
 
 ## Batch Sets
@@ -77,7 +77,7 @@ Status: ✅ implemented (CLI command exists + wired to this endpoint) · ⛔ def
 |---|---|---|---|---|
 | `batch-sets list` | GET `/v1/corpora/{id}/batch-sets` | ✅ | free | J-024 Unit 5 — list batch sets for a corpus |
 | `batch-sets get` | GET `/v1/batch-sets/{id}` | ✅ | free | J-024 Unit 5 — batch-set detail |
-| `batch-sets retry` | POST `/v1/batch-sets/{id}/retry` | ✅ | free | retry a failed_recoverable batch-set (invalid in other states) |
+| `batch-sets retry` | POST `/v1/batch-sets/{id}/retry` | ✅ | free | always refused (`retry_not_available`): send the load again |
 | `batch-sets abandon` | POST `/v1/batch-sets/{id}/abandon` | ✅ | free | abandon a batch-set (invalid for terminal committed/abandoned states) |
 
 ## Content Analysis
