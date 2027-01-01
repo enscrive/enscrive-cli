@@ -421,6 +421,31 @@ pub fn run(args: &StudioArgs) -> i32 {
     }
 }
 
+/// Studio passes this code on when its window could not open, if it is told with [`STARTS_AGAIN`] that it is started once
+/// more then. One from before knows nothing of that and goes on by itself, as it always did.
+#[cfg(target_os = "linux")]
+const NO_WINDOW: i32 = 69;
+#[cfg(target_os = "linux")]
+const STARTS_AGAIN: &str = "ENSCRIVE_STUDIO_STARTS_AGAIN";
+
+/// In a Linux inside Windows (WSL) the browser is one of Windows, which Studio cannot see. It shows a number, and the person
+/// types that into the terminal in which Studio runs. So Studio has to run there when no window opens.
+#[cfg(target_os = "linux")]
+fn is_inside_windows() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some_and(|name| !name.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn start_without_a_window(binary: &Path, args: &[String]) -> std::io::Result<i32> {
+    eprintln!();
+    let mut cmd = Command::new(binary);
+    cmd.args(args).env_remove(STARTS_AGAIN);
+    for screen in ["WAYLAND_DISPLAY", "DISPLAY"] {
+        cmd.env_remove(screen);
+    }
+    cmd.status().map(|status| status.code().unwrap_or(1))
+}
+
 fn exec_child(binary: &Path, args: &[String], workdir: Option<&Path>, is_window: bool) -> i32 {
     let mut cmd = Command::new(binary);
     cmd.args(args);
@@ -429,9 +454,24 @@ fn exec_child(binary: &Path, args: &[String], workdir: Option<&Path>, is_window:
     }
     // Without a screen there is no window: then it runs here, until Ctrl+C, as it says itself.
     #[cfg(target_os = "linux")]
-    let ended = has_gui_display()
-        .then(|| super::outlive::start(&mut cmd, is_window))
-        .flatten();
+    let ended = {
+        let starts_again = !is_window && is_inside_windows();
+        if starts_again {
+            cmd.env(STARTS_AGAIN, "1");
+        }
+        let ended = has_gui_display()
+            .then(|| super::outlive::start(&mut cmd, is_window))
+            .flatten();
+        match ended {
+            Some(Ok(NO_WINDOW)) if starts_again => Some(start_without_a_window(binary, args)),
+            // It runs here then, and nobody starts it again.
+            None => {
+                cmd.env_remove(STARTS_AGAIN);
+                None
+            }
+            ended => ended,
+        }
+    };
     #[cfg(not(target_os = "linux"))]
     let ended = {
         let _ = is_window;
