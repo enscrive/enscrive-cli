@@ -367,7 +367,7 @@ fn inside_windows_it_starts_again_in_the_terminal_when_no_window_opens() {
     let canvas = r#"
 if [ -n "$WAYLAND_DISPLAY$DISPLAY" ]; then
   echo no window here >&2
-  [ "$ENSCRIVE_STUDIO_STARTS_AGAIN" = 1 ] && [ ! -e "$HOME/old" ] && exit 69
+  [ "$ENSCRIVE_STUDIO_STARTS_AGAIN" = "$PPID" ] && [ ! -e "$HOME/old" ] && exit 69
   echo it goes on by itself; exit 4
 fi
 echo "once more: $*, told ${ENSCRIVE_STUDIO_STARTS_AGAIN:-nothing}"; read number; echo "typed: $number"; exit 7"#;

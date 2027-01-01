@@ -422,9 +422,10 @@ pub fn run(args: &StudioArgs) -> i32 {
 }
 
 /// Studio passes this code on when its window could not open, if it is told with [`STARTS_AGAIN`] that it is started once
-/// more then. One from before knows nothing of that and goes on by itself, as it always did.
+/// more then. An older Studio knows nothing of that and goes on by itself, as it always did.
 #[cfg(target_os = "linux")]
 const NO_WINDOW: i32 = 69;
+/// Holds the number of this program: it counts only for what is started right from here.
 #[cfg(target_os = "linux")]
 const STARTS_AGAIN: &str = "ENSCRIVE_STUDIO_STARTS_AGAIN";
 
@@ -457,7 +458,7 @@ fn exec_child(binary: &Path, args: &[String], workdir: Option<&Path>, is_window:
     let ended = {
         let starts_again = !is_window && is_inside_windows();
         if starts_again {
-            cmd.env(STARTS_AGAIN, "1");
+            cmd.env(STARTS_AGAIN, std::process::id().to_string());
         }
         let ended = has_gui_display()
             .then(|| super::outlive::start(&mut cmd, is_window))
