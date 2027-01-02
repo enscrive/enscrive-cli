@@ -359,3 +359,46 @@ fn for_the_terminals_one_helper_is_enough() {
     }
     assert_eq!((with_the_service, after_it), (1, 0));
 }
+
+/// Inside Windows Studio runs in the terminal itself when no window opens: there the person types the number that a browser
+/// shows. Elsewhere, and with a Studio from before, nothing changes.
+#[test]
+fn inside_windows_it_starts_again_in_the_terminal_when_no_window_opens() {
+    let canvas = r#"
+if [ -n "$WAYLAND_DISPLAY$DISPLAY" ]; then
+  echo no window here >&2
+  [ "$ENSCRIVE_STUDIO_STARTS_AGAIN" = "$PPID" ] && [ ! -e "$HOME/old" ] && exit 69
+  echo it goes on by itself; exit 4
+fi
+echo "once more: $*, told ${ENSCRIVE_STUDIO_STARTS_AGAIN:-nothing}"; read number; echo "typed: $number"; exit 7"#;
+    for (inside, is_old, code, words) in [
+        (
+            true,
+            false,
+            7,
+            "once more: studio --slice code, told nothing\ntyped: 4236",
+        ),
+        (false, false, 4, "it goes on by itself"),
+        (true, true, 4, "it goes on by itself"),
+    ] {
+        let home = home(canvas, "");
+        if is_old {
+            fs::write(home.path().join("old"), "").unwrap();
+        }
+        let typed = home.path().join("typed");
+        fs::write(&typed, "4236\n").unwrap();
+        let mut cmd = studio(home.path());
+        cmd.args(["--slice", "code"]);
+        cmd.stdin(fs::File::open(&typed).unwrap());
+        if inside {
+            cmd.env("WSL_DISTRO_NAME", "Ubuntu-26.04");
+        }
+        let output = cmd.output().unwrap();
+        let said = said(&output);
+        assert_eq!(output.status.code(), Some(code), "{said}");
+        assert!(
+            said.contains(words) && said.contains("no window here"),
+            "{said}"
+        );
+    }
+}
